@@ -2,10 +2,19 @@
   Top up in Phantom — opens Phantom's own Buy USDC screen, and carries the
   steps plus the wallet address for when it cannot.
 
-  THE BUTTON WORKS. window.phantom.app.buy({ buy, amount, redirectURL }) issues
-  the extension's phantom_deep_link_onramp request and Phantom opens its Buy
-  form on the token named. Verified against Phantom 26.28.1 loaded in Chromium,
-  2026-09-06: the method exists, does not throw, and the extension acts on it.
+  THE API IS REAL; WHETHER YOUR PHANTOM ROUTES IT IS NOT GUARANTEED.
+  window.phantom.app.buy() — and the request it wraps,
+  phantom_deep_link_onramp — genuinely exists on the injected provider. But the
+  DESKTOP extension does not implement every deep link the shared schema
+  defines: on the operator's Phantom 26.28.1 the call came back
+  "phantom_deep_link_onramp isn't implemented" (measured 2026-09-06, in the
+  console, on a fresh web3 login). The handler name appears as a key in the
+  bundle, so reading the source suggested otherwise — the running extension is
+  the only authority, and it said no.
+
+  So this card ASKS and reports the answer. It is not a promise that Phantom
+  will open, and the steps below are not decoration: they are the route
+  whenever the ask is refused.
 
   READ THIS BEFORE BELIEVING A "PHANTOM HAS NO API FOR THIS" COMMENT ANYWHERE
   IN THIS REPO — including the one that used to sit here, and the one in
@@ -85,9 +94,8 @@
        // now parses this attribute the way a browser does.
        buyToken: '<%= phantom_onramp_caip19 %>',
 
-       // THE REAL THING: window.phantom.app.buy() issues phantom_deep_link_onramp
-       // and Phantom opens its Buy form on the named token. See the header for
-       // how this was nearly missed.
+       // Asks Phantom to open its Buy screen (phantom_deep_link_onramp) and
+       // reports the answer. See the header: the desktop extension may refuse.
        openPhantomBuy: function() {
          var self = this
          var app = window.phantom && window.phantom.app
@@ -97,17 +105,33 @@
          }
          self.opening = true
          self.openError = ''
-         try {
-           // buy() fires the request and resolves immediately — it does NOT
-           // await the purchase, so its promise says nothing about the outcome
-           // and there is no success signal to wait for. The spinner is a
-           // handoff cue, cleared on a timer, not a completion report.
-           Promise.resolve(app.buy({ buy: self.buyToken })).catch(function(e) {
-             self.openError = (e && e.message) ? e.message : 'Phantom could not open its Buy screen.'
-           })
-         } catch (e) {
-           self.openError = (e && e.message) ? e.message : 'Phantom could not open its Buy screen.'
-         }
+         // request(), NOT buy(). Phantom's buy() is an async wrapper that fires
+         // this.request(...) WITHOUT returning or awaiting it, so its own
+         // promise resolves immediately and the request's rejection escapes as
+         // an Uncaught (in promise) — invisible to any .catch() on buy(). That
+         // is how a real failure (phantom_deep_link_onramp isn't implemented,
+         // measured on the operator's desktop Phantom 26.28.1) reached the
+         // console while this card showed nothing. Calling request() directly
+         // is the only way to see the outcome, so it is the only way to tell
+         // the person what happened.
+         //
+         // buy() otherwise just fills in redirectURL, which is reproduced here.
+         var redirect = window.location.origin + window.location.pathname
+         Promise.resolve(
+           app.request({ method: 'phantom_deep_link_onramp',
+                         params: { buy: self.buyToken, redirectURL: redirect } })
+         ).then(function() {
+           self.opening = false
+         }).catch(function(e) {
+           self.opening = false
+           var msg = (e && e.message) ? e.message : String(e || '')
+           // The desktop extension does not route every deep link its shared
+           // schema defines. Say so plainly and point at the steps, rather than
+           // echoing an RPC string at someone trying to buy USDC.
+           self.openError = /isn't implemented|not implemented/i.test(msg)
+             ? 'This version of Phantom cannot open its Buy screen from a website. Use the steps below.'
+             : (msg || 'Phantom could not open its Buy screen.')
+         })
          setTimeout(function() { self.opening = false }, 1200)
        }
      }"
@@ -131,11 +155,10 @@
     browser toolbar rather than from this page.
   </p>
 
-  <%# OPEN PHANTOM'S BUY FORM — the button the operator asked for, doing the
-      thing it says. window.phantom.app.buy({ buy: <mainnet USDC CAIP-19> })
-      issues phantom_deep_link_onramp and the extension opens its Buy screen on
-      USDC. See the header for what this replaced and why it took so long to
-      find. %>
+  <%# BUY USDC IN PHANTOM — asks the extension to open its Buy screen via
+      phantom_deep_link_onramp. Phantom may refuse (see the header: the desktop
+      build did not route it on 26.28.1), so the failure is CAUGHT and shown
+      rather than left in the console, and the steps below remain the route. %>
   <div class="mb-4">
     <button type="button" data-phantom-open-button
             @click="openPhantomBuy()" :disabled="opening"

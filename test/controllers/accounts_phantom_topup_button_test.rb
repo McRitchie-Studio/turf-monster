@@ -109,7 +109,13 @@ class AccountsPhantomTopupButtonTest < ActionDispatch::IntegrationTest
     # name, not merely that a button exists.
     assert_select "button[data-phantom-open-button]", count: 1
     assert_includes response.body, "window.phantom && window.phantom.app"
-    assert_includes response.body, "app.buy({ buy: self.buyToken })"
+    # request(), not buy(): buy() never returns its inner request, so the
+    # rejection escapes as Uncaught (in promise) and no .catch can see it.
+    # That is how a real "isn't implemented" failure reached the console
+    # while the card showed the user nothing.
+    assert_includes response.body, "method: 'phantom_deep_link_onramp'"
+    refute_includes response.body, "app.buy(",
+                    "buy() swallows its own rejection — call request() directly"
   end
 
   test "the buy token is mainnet USDC, never the devnet mint" do
@@ -140,6 +146,10 @@ class AccountsPhantomTopupButtonTest < ActionDispatch::IntegrationTest
     # actual route.
     assert_select "[data-phantom-open-error]", count: 1
     assert_match(/no Phantom that can open its Buy screen/, response.body)
+    # And the refusal path: Phantom answering "isn't implemented" must become a
+    # sentence about what to do, not an RPC string.
+    assert_match(/isn't implemented\|not implemented/, response.body)
+    assert_match(/cannot open its Buy screen from a website/, response.body)
     assert_match(/Click the .*Phantom icon/m, response.body,
                  "the steps must remain — they serve the no-extension reader")
   end
@@ -171,7 +181,8 @@ class AccountsPhantomTopupButtonTest < ActionDispatch::IntegrationTest
     # through would still leave the earlier ones intact and this green.
     assert_includes x_data, "openPhantomBuy",
                     "x-data truncated before openPhantomBuy"
-    assert_includes x_data, "app.buy(", "x-data truncated inside openPhantomBuy"
+    assert_includes x_data, "phantom_deep_link_onramp",
+                    "x-data truncated inside openPhantomBuy"
     assert_match(/\}\s*\)\s*\z/m, x_data.strip + ")",
                  "x-data should close cleanly")
     refute_includes x_data, '"', "a double-quote inside x-data ends the attribute"
