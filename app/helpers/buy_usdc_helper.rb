@@ -30,11 +30,13 @@ module BuyUsdcHelper
   # Where the row goes. This is the destination for a reader who may not have
   # Phantom INSTALLED, so it is the website rather than an extension call.
   #
-  # ITS PREMISE WAS WRONG AND IS CORRECTED BELOW. This comment used to claim
-  # Phantom exposes NO web API for "open your buy screen". It does —
-  # window.phantom.app.buy(), see phantom_onramp_caip19. That call needs the
-  # extension present, so it does not serve THIS row's audience, but the flat
-  # claim was false and other code was written on the strength of it.
+  # ITS PREMISE IS RIGHT, BUT FOR THE WRONG REASON, and the distinction cost a
+  # day. Phantom DOES expose window.phantom.app.buy() to a page — the API is
+  # injected and callable. The desktop extension simply does not IMPLEMENT it,
+  # nor any of the 22 deep links beside it. So "a page cannot send anyone
+  # straight there" holds on desktop, but an enumeration of the API surface
+  # will contradict it; only calling the method shows the truth. See the note
+  # below the URL.
   #
   # THIS IS A MARKETING LANDING PAGE, NOT A UNIVERSAL LINK, and an earlier version
   # of this comment claimed otherwise while citing modals/_wallet_setup as
@@ -52,35 +54,20 @@ module BuyUsdcHelper
     ENV["PHANTOM_BUY_URL"].presence || PHANTOM_BUY_URL
   end
 
-  # --- The in-extension Buy screen ------------------------------------------
+  # --- Phantom's in-extension Buy screen: NOT REACHABLE FROM A PAGE ---------
   #
-  # Phantom DOES expose a page-callable way to open its Buy form, and the note
-  # above ("Phantom exposes NO web API for 'open your buy screen'") was wrong.
-  # It is window.phantom.app.buy({ buy, amount, redirectURL }), which issues the
-  # phantom_deep_link_onramp request to the extension. Verified against Phantom
-  # 26.28.1 loaded in Chromium, 2026-09-06: the method is real, it does not
-  # throw, and the extension acts on it.
+  # No helper here, on purpose, and this note exists so the next person does not
+  # write one. window.phantom.app.buy() and the 22 phantom_deep_link_* methods
+  # ARE injected into the page by the desktop extension — and the desktop
+  # extension implements NONE of them; every one answers "isn't implemented"
+  # (swept against Phantom 26.28.1 on a real wallet, 2026-09-06). The handlers
+  # ship only in Phantom's mobile build, while the shared schema ships in the
+  # desktop bundle, so reading the source suggests a working API that is not
+  # there.
   #
-  # WHY IT WAS MISSED, worth writing down because the mistake is easy to repeat:
-  # window.phantom's namespaces are non-ENUMERABLE own properties, so
-  # Object.keys(window.phantom) returns [] and the API looks absent. Only
-  # Object.getOwnPropertyNames finds `solana` and `app`, and `buy` itself lives
-  # on the prototype. An enumeration that says "nothing there" is not proof.
-  #
-  # MAINNET, DELIBERATELY NOT Solana::Config::USDC_MINT. The fiat onramp buys
-  # REAL USDC with a REAL card; there is no devnet fiat rail. Locally
-  # Solana::Config::USDC_MINT is a devnet test mint (222Dcu… on this desk), and
-  # handing that to Phantom would name a token its onramp cannot sell. The
-  # canonical mainnet USDC mint is the right answer in EVERY environment here,
-  # which is exactly why this does not read the app's cluster config.
-  USDC_MAINNET_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".freeze
-
-  # CAIP-19 asset id for mainnet USDC — the shape Phantom's deep links take for
-  # a token (its swap deeplink documents the same `solana:101/address:<mint>`
-  # form). `101` is Solana mainnet-beta.
-  def phantom_onramp_caip19
-    "solana:101/address:#{USDC_MAINNET_MINT}"
-  end
+  # A CAIP-19 mint constant and a buy button were written against that API and
+  # removed when the sweep came back empty. modals/_phantom_topup carries the
+  # full list of what was tried and measured.
 
   # --- The explainer video -------------------------------------------------
   #
