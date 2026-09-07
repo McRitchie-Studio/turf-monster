@@ -93,6 +93,44 @@ class AccountsPhantomTopupButtonTest < ActionDispatch::IntegrationTest
       "navigator.clipboard.writeText($store.session.address)"
   end
 
+  test "the Open Phantom control is gated to the degraded signer state" do
+    phantom!
+    log_in_as @user
+    get_account
+    assert_response :success
+
+    # The button ships in the markup, but inside a template x-if keyed on the
+    # ONE store state where connect() actually raises Phantom's window. The
+    # gate is the contract: on a 'live' session Phantom auto-approves a trusted
+    # site and no window appears, so an ungated button would be a control that
+    # silently does nothing. Assert the CONDITION, not just the button —
+    # dropping the x-if would leave the button rendering and this test green.
+    assert_select "[data-phantom-open-button]", count: 1
+    # BOTH halves, because either alone is fooled. The condition string lives in
+    # the canOpen getter inside x-data, so deleting the template x-if would
+    # leave it in the body and this test green while the button rendered
+    # unconditionally. The x-if is what actually gates.
+    assert_includes response.body, "$store.wallet.state === 'degraded'"
+    assert_match(/<template x-if="canOpen">/, response.body,
+                 "the button must stay wrapped in the canOpen gate")
+    assert_includes response.body, "reg.get('phantom')"
+  end
+
+  test "the Open Phantom control never promises the Buy screen" do
+    phantom!
+    log_in_as @user
+    get_account
+    assert_response :success
+
+    # connect() lands on Phantom's APPROVAL prompt and closes on approval — it
+    # does not park anyone in the wallet or reach Buy. So the two steps must
+    # survive alongside it rather than be replaced by it, and the button's own
+    # copy must claim only the reconnect.
+    assert_match(/this reconnects it/, response.body)
+    assert_match(/Click the .*Phantom icon/m, response.body,
+                 "the steps must remain — the button does not replace them")
+  end
+
   test "the card links nowhere into chrome-extension:// (it cannot work)" do
     phantom!
     log_in_as @user
