@@ -34,3 +34,13 @@
 <template x-if="$store.modals.current().id === 'cosign-rejected'">
   <%= render "modals/cosign_rejected" %>
 </template>
+
+<%# Top up in Phantom — the /account signpost to Phantom's own Buy USDC screen
+    (a page cannot open the extension popup; see modals/_phantom_topup for the
+    measurement). Static copy, no props, no server gating inside the card — the
+    wallet_kind gate lives on shared/_phantom_topup_button, which is the only
+    thing that opens it. Registered here rather than in a layout block so it
+    reaches BOTH the live layout and the /admin/modals gallery. %>
+<template x-if="$store.modals.current().id === 'phantom-topup'">
+  <%= render "modals/phantom_topup" %>
+</template>

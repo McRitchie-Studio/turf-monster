@@ -344,6 +344,15 @@ class AdminController < ApplicationController
       label: "Cosign rejected (tx mismatch)", key: "cosign-rejected",
       modal_id: "cosign-rejected", file: "app/views/modals/_cosign_rejected.html.erb",
       props: {} },
+    { group: "Web3",
+      # The /account signpost to Phantom's own Buy USDC screen. Static copy, no
+      # props — opens via the app-wide registration in modals/_host_extras, the
+      # same route cosign-rejected takes. Live it is reached from
+      # shared/_phantom_topup_button, which is gated on wallet_kind == :phantom;
+      # the gallery has no such gate and previews the card for everyone.
+      label: "Top up in Phantom", key: "phantom-topup",
+      modal_id: "phantom-topup", file: "app/views/modals/_phantom_topup.html.erb",
+      props: {} },
 
     { group: "Profile",
       label: "Change username", key: "username",

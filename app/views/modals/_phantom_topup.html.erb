@@ -1,0 +1,115 @@
+<%#
+  Top up in Phantom — the /account answer to "I already have Phantom, how do I
+  put USDC in it right now?".
+
+  READ THIS BEFORE "FIXING" IT INTO A ONE-CLICK LINK. It cannot be one. A web
+  page cannot open the Phantom extension popup, and that is a browser rule, not
+  a gap in this markup. BuyUsdcHelper#phantom_buy_url says the same thing from
+  the other side ("Phantom exposes NO web API for 'open your buy screen'"); this
+  is the measurement behind it, taken 2026-09-06 against Phantom 26.28.1 loaded
+  in Chromium:
+
+    · An <a> click, window.open() and a location assignment to
+      chrome-extension://bfnaelmomeimhlpmgjnjophhpkkoljpa/popup.html ALL land on
+      chrome-error://chromewebdata/. Chrome blocks renderer-initiated navigation
+      to an extension resource that is not web-accessible, and Phantom's
+      manifest declares only solana.js, phantom.js, evm*.js and sui.js —
+      popup.html is NOT among them.
+    · Phantom's background serviceWorker calls chrome.action.openPopup() only
+      from chrome.action.onClicked and its own notification flows. There is no
+      dApp-callable path, and the injected provider exposes no method for it
+      (grep solana.js: eth_*, personal_sign, phantom_accountChanged only).
+    · Phantom documents NO buy/onramp deeplink. The swap deeplink
+      (phantom.app/ul/v1/swap) is mobile-only and, opened on desktop with the
+      extension installed, lands on Phantom's marketing homepage — which is also
+      what phantom_buy_url can offer, and why this card does not reuse it.
+
+  So the honest affordance is a signpost plus the address, and the copy says so
+  rather than implying a button will do the opening.
+
+  WHY NOT modals/_buy_usdc, WHICH ALSO HAS A PHANTOM ROW. That card is the
+  FUNDS WALL — showFundsNeeded routes a player there mid-entry, it teaches what
+  a stablecoin is, it carries the video and the Detailed Guide, and its Phantom
+  row opens phantom.com because its reader may not have Phantom yet. This card
+  serves the opposite reader: someone on /account who HAS Phantom linked (the
+  button is gated on wallet_kind == :phantom) and wants the two steps and their
+  address. Sending them to a marketing page, a video and "your lineup is saved"
+  would answer a question they did not ask. The two are deliberately separate
+  and neither is the other's entry point.
+
+  THE KEYBOARD SHORTCUT IS DELIBERATELY NOT MENTIONED. Phantom's manifest
+  suggests Alt+Shift+P for _execute_action, but Chrome only grants it when it is
+  free — on the operator's own Default profile it is already taken by another
+  extension, so Phantom has no shortcut there at all. Printing a keystroke that
+  does nothing on the machine reading it is worse than printing none.
+
+  Opened with $store.modals.open('phantom-topup', {}) from
+  shared/_phantom_topup_button. Registered app-wide in modals/_host_extras, so
+  it needs no per-callsite locals and is previewable at /admin/modals.
+
+  CRITICAL: rendered inside a host template x-if, so a SINGLE root element.
+%>
+<div x-data="{ copied: false }" class="relative">
+
+  <%# Engine close mark. The parent is class="relative" above, which this
+      absolutely-positioned button anchors to. %>
+  <%= render "studio/modals/blocks/close_x" %>
+
+  <%# Brand sprite. MUST live inside this single root — a sibling would be
+      dropped by the host's template x-if, painting an empty icon. %>
+  <%= render "studio/modals/blocks/wallet_brand_sprite" %>
+
+  <div class="text-center pt-1 mb-3">
+    <svg class="w-10 h-10 mx-auto mb-2" aria-hidden="true"><use href="#se-wallet-phantom"></use></svg>
+    <h3 class="text-heading font-bold text-lg leading-tight">Top up USDC in Phantom</h3>
+  </div>
+
+  <p class="text-xs text-body mb-4 text-center">
+    Phantom's Buy screen lives inside the extension, so it opens from your
+    browser toolbar rather than from this page.
+  </p>
+
+  <%# The two steps. An <ol> because the order is the whole instruction. %>
+  <ol class="space-y-3 mb-4">
+    <li class="flex items-start gap-3">
+      <span class="shrink-0 w-6 h-6 rounded-full bg-primary text-white font-bold text-xs flex items-center justify-center">1</span>
+      <span class="text-sm text-body">
+        Click the <span class="text-heading font-semibold">Phantom icon</span> in
+        your Chrome toolbar, up beside the address bar.
+      </span>
+    </li>
+    <li class="flex items-start gap-3">
+      <span class="shrink-0 w-6 h-6 rounded-full bg-primary text-white font-bold text-xs flex items-center justify-center">2</span>
+      <span class="text-sm text-body">
+        Choose <span class="text-heading font-semibold">Buy</span>, then
+        <span class="text-heading font-semibold">USDC</span>, and enter an amount.
+      </span>
+    </li>
+  </ol>
+
+  <%# The address, copyable — the second half of the job. Phantom's Buy screen
+      already targets this wallet, but the same address is what a player needs to
+      send USDC in from an exchange or another wallet, which is the path this
+      card would otherwise leave them to hunt for. Pattern lifted from
+      modals/_wallet_deposit so the two behave identically. %>
+  <div class="border-t border-strong pt-3">
+    <p class="text-xs text-body text-center mb-2">
+      Or send USDC to your wallet address:
+    </p>
+    <div class="flex items-center gap-2">
+      <code class="flex-1 px-2 py-1 bg-surface rounded text-xs font-mono truncate"
+            data-phantom-topup-address
+            x-text="$store.session.address"></code>
+      <button type="button"
+              data-phantom-topup-copy
+              @click="navigator.clipboard && navigator.clipboard.writeText($store.session.address); copied = true; setTimeout(() => copied = false, 1500)"
+              class="btn btn-sm">
+        <span x-text="copied ? 'Copied' : 'Copy'"></span>
+      </button>
+    </div>
+  </div>
+
+  <p class="text-center text-xs text-muted mt-4">
+    Come back here once it lands &mdash; hit Refresh Wallet to see the new balance.
+  </p>
+</div>

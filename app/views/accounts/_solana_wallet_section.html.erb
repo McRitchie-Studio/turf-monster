@@ -172,6 +172,13 @@
         <%# Buy USDC (Coinbase CDP onramp) — primary CTA, first in the row;
             outline style matches Refresh; serves both web2 + web3 wallets. %>
         <%= render "shared/buy_usdc_button", button_class: "btn btn-outline btn-sm" %>
+        <%# Top up in Phantom — the self-custody route: a two-step signpost to
+            Phantom's own Buy USDC screen plus the copyable address. Self-gated
+            on wallet_kind == :phantom, so a managed-wallet account never sees
+            an instruction it cannot follow. Sits beside Buy USDC rather than
+            replacing it: that one is the in-site Coinbase rail, this one hands
+            the job to the wallet the player already signs with. %>
+        <%= render "shared/phantom_topup_button", button_class: "btn btn-outline btn-sm" %>
         <%# Buy Entry Token — deep-link to the entry-token purchase page (/tokens/buy),
             sitting beside Buy USDC + Refresh in the wallet-actions row. %>
         <%= link_to tokens_buy_path, class: "btn btn-outline btn-sm", data: { testid: "buy-entry-token" } do %>

@@ -1,0 +1,49 @@
+<%# locals: (button_class: "btn btn-outline btn-sm") %>
+<%#
+  Shared "Top up in Phantom" button — opens modals/_phantom_topup, the two-step
+  signpost to Phantom's own Buy USDC screen plus the copyable wallet address.
+
+  GATED ON wallet_kind == :phantom, not on solana_connected?. Every account gets
+  an after_create managed wallet, so solana_connected? is true for people who
+  have never installed Phantom, and this card's whole content ("click the
+  Phantom icon in your toolbar") is nonsense to them — they cannot act on it and
+  have no extension to click. wallet_kind is the same predicate the wallet
+  section's Phantom badge and live-check already key on, so the button appears
+  exactly where that badge says "Phantom".
+
+  NO FLAG. Unlike shared/_buy_usdc_button, which gates on AppFlags.cdp_ramp?
+  because it opens a real payment rail, this button opens instructions. There is
+  no rail to switch off, nothing is bought here, and no money moves — so a flag
+  would only be a way to hide a help card.
+
+  IT ASKS current_user, NOT the surrounding partial's `user` local, and that is
+  deliberate. The card this opens shows $store.session.address — the VIEWER's
+  address, resolved client-side. Gating on `user` would let the button appear
+  while looking at somebody else's wallet section and then hand the viewer their
+  own address under that person's heading. The gate and the card must describe
+  the same person, so both key on the viewer.
+
+  Pass button_class to size it for the surrounding row.
+%>
+<% if current_user&.wallet_kind == :phantom %>
+  <button type="button" data-phantom-topup-button
+          @click="$store.modals.open('phantom-topup', {})"
+          class="<%= button_class %>">
+    <span class="inline-flex items-center gap-1.5">
+      <%# NOT the engine sprite. #se-wallet-phantom is rendered inside the MODAL
+          (a <use> with no sprite on the page paints nothing) and this button sits
+          in a wallet-actions row that has no sprite of its own, so it carries the
+          PNG directly.
+
+          phantom-purple.png, not phantom-white.png: both are the bare ghost
+          glyph on transparency rather than a tile, so the white one disappears
+          against a light surface. The purple mark reads on both themes, which is
+          why modals/_wallet_setup picked it for the same job.
+
+          h-4 w-auto, not w-4 h-4 — the asset is 593x493, so forcing a square
+          squashes the glyph. %>
+      <img src="/phantom-purple.png" alt="" aria-hidden="true" class="h-4 w-auto">
+      Top up in Phantom
+    </span>
+  </button>
+<% end %>
