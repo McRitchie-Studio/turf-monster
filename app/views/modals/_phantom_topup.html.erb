@@ -33,12 +33,14 @@
   signTransaction, signAllTransactions, signAndSendTransaction,
   signAndSendAllTransactions, signMessage, signIn, handleNotification, request,
   removeAllListeners. Every one is a signing or connection request. connect() is
-  the closest thing, because Phantom raises its APPROVAL window to service it —
-  but only when the site is not already trusted. On a connected session it
-  auto-approves and nothing appears. That is why the Open Phantom button below
-  is gated to the 'degraded' store state and is absent the rest of the time: it
-  is the one state where the window is certain to appear. It also lands on the
-  approval prompt, not the Buy screen, so it REPLACES neither step below.
+  the closest thing, because Phantom raises its APPROVAL window to service it.
+  Its limit is trust: a site Phantom already trusts is auto-approved, and the
+  belief in circulation — mine, stated to the operator before it was checked —
+  is that no window paints in that case. That was never measured, so the Open
+  Phantom button does NOT predict it. It always renders, calls connect(), and
+  reports the no-op when it happens (a resolve under 250ms means nothing
+  appeared; see didNotOpen). It lands on the approval prompt, not the Buy
+  screen, so it REPLACES neither step below.
 
   WHY NOT modals/_buy_usdc, WHICH ALSO HAS A PHANTOM ROW. That card is the
   FUNDS WALL — showFundsNeeded routes a player there mid-entry, it teaches what
@@ -67,13 +69,19 @@
        opening: false,
        openError: '',
 
-       // The ONLY state in which connect() actually opens anything. See the
-       // header note: on a 'live' session Phantom auto-approves a trusted site
-       // and no window appears, so offering the button there would be a control
-       // that silently does nothing. 'mismatched' is excluded too — a DIFFERENT
-       // wallet is connected, which connect() does not resolve and which the
-       // wallet-changed modal already owns.
-       get canOpen() { return !!($store.wallet && $store.wallet.state === 'degraded') },
+       // Set when connect() resolved so fast that Phantom cannot have painted
+       // anything — see openPhantom(). Drives the stayed-shut hint.
+       //
+       // NOT A DOUBLE QUOTE ANYWHERE BELOW, comments included. This whole
+       // x-data is the value of a double-quoted HTML attribute, so the first
+       // stray double-quote ENDS THE ATTRIBUTE (this comment cannot even spell
+       // the character) — the object is truncated mid-expression
+       // and Alpine throws SyntaxError, killing every binding in this card
+       // (Copy, the spinner, the hints) rather than just the line it is on.
+       // It cost a live regression here: a quoted phrase in this very comment
+       // took the whole component down while the server-rendered markup, and
+       // every assertion reading it, stayed perfectly green.
+       didNotOpen: false,
 
        openPhantom: function() {
          var self = this
@@ -85,8 +93,18 @@
          }
          self.opening = true
          self.openError = ''
+         self.didNotOpen = false
+         var startedAt = Date.now()
          Promise.resolve(p.connect()).then(function() {
            self.opening = false
+           // THE NO-OP TELL. Phantom auto-approves a site it already trusts,
+           // resolving connect() without ever painting a window — and it fires
+           // no event that distinguishes that from an approval. Elapsed time
+           // does: a person cannot read and approve a prompt in a quarter
+           // second, so a resolve that fast means nothing appeared on screen.
+           // Reporting it is the whole point; the alternative is a button that
+           // looks broken and cannot say why.
+           if (Date.now() - startedAt < 250) self.didNotOpen = true
          }).catch(function(e) {
            self.opening = false
            // A rejection is usually the person declining the prompt, which is a
@@ -115,50 +133,54 @@
     browser toolbar rather than from this page.
   </p>
 
-  <%# OPEN PHANTOM — shown ONLY while the signer is gone (store state
-      'degraded': a web3 session with no provider connected in this browser).
+  <%# OPEN PHANTOM — the primary control, always offered (operator ask,
+      repeated: "I want a button in this model to trigger the open phantom").
 
       WHAT IT ACTUALLY DOES, because the label is shorter than the truth: it
       calls the provider's connect(), which makes Phantom raise its APPROVAL
-      window. That window closes on approval — it does not park the person
-      inside the wallet — so the two steps below still stand and are not
-      hidden while this shows. It is a way to summon Phantom, not a way to
-      reach the Buy screen.
+      window. That is the ONLY lever a web page has — the injected provider's
+      eleven methods are all signing or connection requests, and none opens the
+      wallet UI (enumerated live, see the header). The window closes on
+      approval and lands nowhere near Buy, so the two steps below STAY: they
+      are the only route to the USDC screen, and this button is a way to summon
+      Phantom, not a way to reach it.
 
-      WHY IT IS NOT ALWAYS OFFERED. connect() is a connection request, not a
-      "show yourself" primitive; against an already-trusted site Phantom
-      auto-approves it and nothing appears on screen. A button that opens a
-      window only sometimes is worse than one that is absent when it cannot
-      work, so canOpen gates it to the one state where the window is certain.
+      HENCE THE LABEL. It says "Open Phantom", not "Buy USDC" and not "Open
+      Phantom USDC", because it cannot deliver a Buy screen and a button that
+      names a destination it cannot reach is worse than a plain one.
 
-      THIS IS A DELIBERATE EXCEPTION to the store's stance that "the reconnect
-      ask is deferred to the moment a web3 TASK actually needs a signature"
-      (solana_stores.js#_handleSignerLost). That rule exists to stop the app
-      NAGGING for a signature nobody asked for. This is the opposite: the
-      person clicked a button whose whole purpose is to raise the wallet. The
-      ask is theirs, so the deferral does not apply. %>
-  <template x-if="canOpen">
-    <div class="mb-4">
-      <button type="button" data-phantom-open-button
-              @click="openPhantom()" :disabled="opening"
-              class="btn btn-primary btn-sm w-full">
-        <span x-show="!opening" class="inline-flex items-center gap-1.5">
-          <img src="/phantom-purple.png" alt="" aria-hidden="true" class="h-4 w-auto">
-          Open Phantom
-        </span>
-        <span x-show="opening" class="inline-flex items-center gap-2" style="display: none;">
-          <span class="cta-spinner" aria-hidden="true"></span>
-          Opening&hellip;
-        </span>
-      </button>
-      <p class="text-[11px] text-muted mt-1.5 text-center">
-        Phantom isn't connected in this browser &mdash; this reconnects it.
-      </p>
-      <p x-show="openError" x-text="openError" style="display: none;"
-         data-phantom-open-error
-         class="text-[11px] text-red-400 mt-1 text-center"></p>
-    </div>
-  </template>
+      IT WAS BRIEFLY GATED to the 'degraded' store state, on the reasoning that
+      connect() only paints a window for an untrusted site. That reasoning was
+      never MEASURED, and the gate made the button invisible in exactly the
+      state the operator kept looking at it from — so it is gone. The no-op is
+      handled honestly instead (see didNotOpen) rather than predicted. %>
+  <div class="mb-4">
+    <button type="button" data-phantom-open-button
+            @click="openPhantom()" :disabled="opening"
+            class="btn btn-primary btn-sm w-full">
+      <span x-show="!opening" class="inline-flex items-center gap-1.5">
+        <img src="/phantom-purple.png" alt="" aria-hidden="true" class="h-4 w-auto">
+        Open Phantom
+      </span>
+      <span x-show="opening" class="inline-flex items-center gap-2" style="display: none;">
+        <span class="cta-spinner" aria-hidden="true"></span>
+        Opening&hellip;
+      </span>
+    </button>
+
+    <%# The honest outcome line. Phantom cannot be made to open on demand when
+        it already trusts this site, so when that happens the card says so and
+        points at the one thing that always works, rather than leaving a button
+        that appears to do nothing. %>
+    <p x-show="didNotOpen" style="display: none;" data-phantom-open-noop
+       class="text-[11px] text-muted mt-1.5 text-center">
+      Phantom is already connected here, so it stayed shut &mdash; use the
+      toolbar icon below.
+    </p>
+    <p x-show="openError" x-text="openError" style="display: none;"
+       data-phantom-open-error
+       class="text-[11px] text-red-400 mt-1.5 text-center"></p>
+  </div>
 
   <%# The two steps. An <ol> because the order is the whole instruction. %>
   <ol class="space-y-3 mb-4">

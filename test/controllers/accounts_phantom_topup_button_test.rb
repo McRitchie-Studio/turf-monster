@@ -93,27 +93,35 @@ class AccountsPhantomTopupButtonTest < ActionDispatch::IntegrationTest
       "navigator.clipboard.writeText($store.session.address)"
   end
 
-  test "the Open Phantom control is gated to the degraded signer state" do
+  test "the Open Phantom control renders unconditionally" do
     phantom!
     log_in_as @user
     get_account
     assert_response :success
 
-    # The button ships in the markup, but inside a template x-if keyed on the
-    # ONE store state where connect() actually raises Phantom's window. The
-    # gate is the contract: on a 'live' session Phantom auto-approves a trusted
-    # site and no window appears, so an ungated button would be a control that
-    # silently does nothing. Assert the CONDITION, not just the button —
-    # dropping the x-if would leave the button rendering and this test green.
-    assert_select "[data-phantom-open-button]", count: 1
-    # BOTH halves, because either alone is fooled. The condition string lives in
-    # the canOpen getter inside x-data, so deleting the template x-if would
-    # leave it in the body and this test green while the button rendered
-    # unconditionally. The x-if is what actually gates.
-    assert_includes response.body, "$store.wallet.state === 'degraded'"
-    assert_match(/<template x-if="canOpen">/, response.body,
-                 "the button must stay wrapped in the canOpen gate")
+    # NO GATE. It was briefly wrapped in a template x-if on the 'degraded' store
+    # state, which made it invisible in the ordinary case — the operator asked
+    # three times for a button and could never see one. It now always renders
+    # and reports the no-op instead of predicting it.
+    assert_select "button[data-phantom-open-button]", count: 1
+    refute_match(/<template x-if="canOpen">/, response.body,
+                 "the degraded-state gate is deliberately gone")
     assert_includes response.body, "reg.get('phantom')"
+  end
+
+  test "the card detects and reports a connect() that opened nothing" do
+    phantom!
+    log_in_as @user
+    get_account
+    assert_response :success
+
+    # Phantom auto-approves a trusted site without painting a window and fires
+    # no event saying so. Elapsed time is the only tell, and reporting it is
+    # what keeps the button from looking broken. Assert the mechanism AND the
+    # message — the threshold alone could survive with nothing rendering it.
+    assert_includes response.body, "Date.now() - startedAt < 250"
+    assert_select "[data-phantom-open-noop]", count: 1
+    assert_match(/it stayed shut/, response.body)
   end
 
   test "the Open Phantom control never promises the Buy screen" do
@@ -123,12 +131,48 @@ class AccountsPhantomTopupButtonTest < ActionDispatch::IntegrationTest
     assert_response :success
 
     # connect() lands on Phantom's APPROVAL prompt and closes on approval — it
-    # does not park anyone in the wallet or reach Buy. So the two steps must
-    # survive alongside it rather than be replaced by it, and the button's own
-    # copy must claim only the reconnect.
-    assert_match(/this reconnects it/, response.body)
+    # does not park anyone in the wallet or reach Buy. Two consequences, both
+    # pinned here: the steps must SURVIVE alongside the button (they are the
+    # only route to the USDC screen), and the button must not NAME a
+    # destination it cannot reach.
     assert_match(/Click the .*Phantom icon/m, response.body,
                  "the steps must remain — the button does not replace them")
+    assert_match(/Choose .*Buy.*, then\s+.*USDC/m, response.body)
+
+    label = response.body[/data-phantom-open-button.*?<\/button>/m]
+    assert label, "the Open Phantom button should be in the page"
+    refute_match(/Buy USDC|Open Phantom USDC/, label,
+                 "the button cannot reach the Buy screen, so it must not name it")
+    assert_match(/Open Phantom/, label)
+  end
+
+  test "the card's x-data survives HTML attribute parsing" do
+    phantom!
+    log_in_as @user
+    get_account
+    assert_response :success
+
+    # THE GUARD THIS FILE WAS MISSING. x-data is the value of a double-quoted
+    # attribute, so one stray double-quote inside it — in a COMMENT is enough —
+    # ends the attribute early. Alpine then throws SyntaxError and every binding
+    # in this card dies: Copy, the spinner, both hints. That happened here, and
+    # nothing caught it: the server-rendered markup is unchanged, so every
+    # assert_select and assert_includes above stayed green over a dead card.
+    #
+    # Parsing the attribute the way a BROWSER does is what makes the difference.
+    # Nokogiri truncates it at the stray quote exactly as Chrome does, so the
+    # tail of the expression simply is not there to be found.
+    root = css_select("[data-phantom-topup-address]").first
+    assert root, "the card should be in the page"
+    x_data = css_select("div[x-data]").map { |n| n["x-data"] }
+                                      .find { |v| v.to_s.include?("openPhantom") }
+    assert x_data, "the card's x-data should survive parsing intact"
+
+    # The tail of the object: present only if the attribute was never truncated.
+    assert_includes x_data, "didNotOpen", "x-data truncated before didNotOpen"
+    assert_match(/\}\s*\)\s*\z/m, x_data.strip + ")",
+                 "x-data should close cleanly")
+    refute_includes x_data, '"', "a double-quote inside x-data ends the attribute"
   end
 
   test "the card links nowhere into chrome-extension:// (it cannot work)" do
