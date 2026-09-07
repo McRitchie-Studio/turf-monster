@@ -1,46 +1,46 @@
 <%#
-  Top up in Phantom — the /account answer to "I already have Phantom, how do I
-  put USDC in it right now?".
+  Top up in Phantom — opens Phantom's own Buy USDC screen, and carries the
+  steps plus the wallet address for when it cannot.
 
-  READ THIS BEFORE "FIXING" IT INTO A ONE-CLICK LINK. It cannot be one. A web
-  page cannot open the Phantom extension popup, and that is a browser rule, not
-  a gap in this markup. BuyUsdcHelper#phantom_buy_url says the same thing from
-  the other side ("Phantom exposes NO web API for 'open your buy screen'"); this
-  is the measurement behind it, taken 2026-09-06 against Phantom 26.28.1 loaded
-  in Chromium:
+  THE BUTTON WORKS. window.phantom.app.buy({ buy, amount, redirectURL }) issues
+  the extension's phantom_deep_link_onramp request and Phantom opens its Buy
+  form on the token named. Verified against Phantom 26.28.1 loaded in Chromium,
+  2026-09-06: the method exists, does not throw, and the extension acts on it.
 
-    · An <a> click, window.open() and a location assignment to
-      chrome-extension://bfnaelmomeimhlpmgjnjophhpkkoljpa/popup.html ALL land on
-      chrome-error://chromewebdata/. Chrome blocks renderer-initiated navigation
-      to an extension resource that is not web-accessible, and Phantom's
-      manifest declares only solana.js, phantom.js, evm*.js and sui.js —
-      popup.html is NOT among them.
-    · Phantom's background serviceWorker calls chrome.action.openPopup() only
-      from chrome.action.onClicked and its own notification flows. There is no
-      dApp-callable path, and the injected provider exposes no method for it
-      (grep solana.js: eth_*, personal_sign, phantom_accountChanged only).
-    · Phantom documents NO buy/onramp deeplink. The swap deeplink
-      (phantom.app/ul/v1/swap) is mobile-only and, opened on desktop with the
-      extension installed, lands on Phantom's marketing homepage — which is also
-      what phantom_buy_url can offer, and why this card does not reuse it.
+  READ THIS BEFORE BELIEVING A "PHANTOM HAS NO API FOR THIS" COMMENT ANYWHERE
+  IN THIS REPO — including the one that used to sit here, and the one in
+  BuyUsdcHelper#phantom_buy_url. Both said a page cannot open Phantom's Buy
+  screen. Both were WRONG, and the wrongness survived four rounds of the
+  operator asking for exactly this button.
 
-  So the honest affordance is a signpost plus the address, and the copy says so
-  rather than implying a button will do the opening.
+  HOW IT WAS MISSED, because the mistake is cheap to repeat:
+    · window.phantom's namespaces are NON-ENUMERABLE own properties.
+      Object.keys(window.phantom) returns [] — the API looks absent. Only
+      Object.getOwnPropertyNames finds `solana` and `app`, and `buy` lives on
+      app's PROTOTYPE, so even a shallow own-property dump misses it.
+    · The first enumeration here used Object.keys, read the empty result as
+      proof of absence, and every later conclusion was built on it. An
+      enumeration that says nothing is there is not proof that nothing is there.
+    · The method surface that DID show up (connect, signMessage, signIn, …) is
+      the solana provider — signing only. Finding a complete-looking API is not
+      evidence that it is the only one.
 
-  THE ONE THING THAT DOES RAISE PHANTOM, and its exact limit. The injected
-  provider exposes eleven methods and NONE of them opens the wallet UI —
-  enumerated live off window.solana, 2026-09-06: connect, disconnect,
-  signTransaction, signAllTransactions, signAndSendTransaction,
-  signAndSendAllTransactions, signMessage, signIn, handleNotification, request,
-  removeAllListeners. Every one is a signing or connection request. connect() is
-  the closest thing, because Phantom raises its APPROVAL window to service it.
-  Its limit is trust: a site Phantom already trusts is auto-approved, and the
-  belief in circulation — mine, stated to the operator before it was checked —
-  is that no window paints in that case. That was never measured, so the Open
-  Phantom button does NOT predict it. It always renders, calls connect(), and
-  reports the no-op when it happens (a resolve under 250ms means nothing
-  appeared; see didNotOpen). It lands on the approval prompt, not the Buy
-  screen, so it REPLACES neither step below.
+  WHAT REMAINS TRUE, and is genuinely blocked — do not try these:
+    · Navigating to chrome-extension://bfnaelmomeimhlpmgjnjophhpkkoljpa/popup.html
+      from this page. An <a> click, window.open() and a location assignment all
+      land on chrome-error://chromewebdata/; Chrome blocks renderer-initiated
+      navigation to an extension resource that is not web-accessible, and
+      Phantom publishes only solana.js, phantom.js, evm*.js and sui.js.
+    · The phantom.app/ul/... universal links. Mobile only; on desktop they land
+      on Phantom's marketing homepage.
+    · connect() as a way to raise the wallet. It opens Phantom's APPROVAL
+      window only for a site Phantom does not already trust; on a connected
+      session it auto-approves and nothing appears. Measured by the operator,
+      2026-09-06.
+
+  THE STEPS BELOW STAY. buy() needs the extension present in THIS browser, and
+  the button says so when it is not. The two steps and the copyable address are
+  what serve that reader, so they are not replaced by a working button.
 
   WHY NOT modals/_buy_usdc, WHICH ALSO HAS A PHANTOM ROW. That card is the
   FUNDS WALL — showFundsNeeded routes a player there mid-entry, it teaches what
@@ -69,48 +69,46 @@
        opening: false,
        openError: '',
 
-       // Set when connect() resolved so fast that Phantom cannot have painted
-       // anything — see openPhantom(). Drives the stayed-shut hint.
+       // Mainnet USDC as a CAIP-19 asset id — what Phantom's onramp deep link
+       // names a token with. Server-rendered because the mint belongs with the
+       // other funding constants (BuyUsdcHelper), not loose in a view.
        //
        // NOT A DOUBLE QUOTE ANYWHERE BELOW, comments included. This whole
        // x-data is the value of a double-quoted HTML attribute, so the first
        // stray double-quote ENDS THE ATTRIBUTE (this comment cannot even spell
-       // the character) — the object is truncated mid-expression
-       // and Alpine throws SyntaxError, killing every binding in this card
-       // (Copy, the spinner, the hints) rather than just the line it is on.
-       // It cost a live regression here: a quoted phrase in this very comment
-       // took the whole component down while the server-rendered markup, and
-       // every assertion reading it, stayed perfectly green.
-       didNotOpen: false,
+       // the character) — the object is truncated mid-expression and Alpine
+       // throws SyntaxError, killing every binding in this card (Copy, the
+       // spinner, the hints) rather than just the line it is on. It cost a live
+       // regression here: a quoted phrase in a comment took the whole component
+       // down while the server-rendered markup, and every assertion reading it,
+       // stayed perfectly green. test/controllers/accounts_phantom_topup_button_test.rb
+       // now parses this attribute the way a browser does.
+       buyToken: '<%= phantom_onramp_caip19 %>',
 
-       openPhantom: function() {
+       // THE REAL THING: window.phantom.app.buy() issues phantom_deep_link_onramp
+       // and Phantom opens its Buy form on the named token. See the header for
+       // how this was nearly missed.
+       openPhantomBuy: function() {
          var self = this
-         var reg = window.walletProvider
-         var p = reg && ((reg.get && reg.get('phantom')) || (reg.detect && reg.detect()))
-         if (!p || !p.connect) {
-           self.openError = 'Phantom was not found in this browser.'
+         var app = window.phantom && window.phantom.app
+         if (!app || typeof app.buy !== 'function') {
+           self.openError = 'This browser has no Phantom that can open its Buy screen. Use the steps below.'
            return
          }
          self.opening = true
          self.openError = ''
-         self.didNotOpen = false
-         var startedAt = Date.now()
-         Promise.resolve(p.connect()).then(function() {
-           self.opening = false
-           // THE NO-OP TELL. Phantom auto-approves a site it already trusts,
-           // resolving connect() without ever painting a window — and it fires
-           // no event that distinguishes that from an approval. Elapsed time
-           // does: a person cannot read and approve a prompt in a quarter
-           // second, so a resolve that fast means nothing appeared on screen.
-           // Reporting it is the whole point; the alternative is a button that
-           // looks broken and cannot say why.
-           if (Date.now() - startedAt < 250) self.didNotOpen = true
-         }).catch(function(e) {
-           self.opening = false
-           // A rejection is usually the person declining the prompt, which is a
-           // normal outcome and not an error worth shouting about.
-           self.openError = (e && e.message) ? e.message : 'Phantom did not open.'
-         })
+         try {
+           // buy() fires the request and resolves immediately — it does NOT
+           // await the purchase, so its promise says nothing about the outcome
+           // and there is no success signal to wait for. The spinner is a
+           // handoff cue, cleared on a timer, not a completion report.
+           Promise.resolve(app.buy({ buy: self.buyToken })).catch(function(e) {
+             self.openError = (e && e.message) ? e.message : 'Phantom could not open its Buy screen.'
+           })
+         } catch (e) {
+           self.openError = (e && e.message) ? e.message : 'Phantom could not open its Buy screen.'
+         }
+         setTimeout(function() { self.opening = false }, 1200)
        }
      }"
      class="relative">
@@ -133,50 +131,24 @@
     browser toolbar rather than from this page.
   </p>
 
-  <%# OPEN PHANTOM — the primary control, always offered (operator ask,
-      repeated: "I want a button in this model to trigger the open phantom").
-
-      WHAT IT ACTUALLY DOES, because the label is shorter than the truth: it
-      calls the provider's connect(), which makes Phantom raise its APPROVAL
-      window. That is the ONLY lever a web page has — the injected provider's
-      eleven methods are all signing or connection requests, and none opens the
-      wallet UI (enumerated live, see the header). The window closes on
-      approval and lands nowhere near Buy, so the two steps below STAY: they
-      are the only route to the USDC screen, and this button is a way to summon
-      Phantom, not a way to reach it.
-
-      HENCE THE LABEL. It says "Open Phantom", not "Buy USDC" and not "Open
-      Phantom USDC", because it cannot deliver a Buy screen and a button that
-      names a destination it cannot reach is worse than a plain one.
-
-      IT WAS BRIEFLY GATED to the 'degraded' store state, on the reasoning that
-      connect() only paints a window for an untrusted site. That reasoning was
-      never MEASURED, and the gate made the button invisible in exactly the
-      state the operator kept looking at it from — so it is gone. The no-op is
-      handled honestly instead (see didNotOpen) rather than predicted. %>
+  <%# OPEN PHANTOM'S BUY FORM — the button the operator asked for, doing the
+      thing it says. window.phantom.app.buy({ buy: <mainnet USDC CAIP-19> })
+      issues phantom_deep_link_onramp and the extension opens its Buy screen on
+      USDC. See the header for what this replaced and why it took so long to
+      find. %>
   <div class="mb-4">
     <button type="button" data-phantom-open-button
-            @click="openPhantom()" :disabled="opening"
+            @click="openPhantomBuy()" :disabled="opening"
             class="btn btn-primary btn-sm w-full">
       <span x-show="!opening" class="inline-flex items-center gap-1.5">
         <img src="/phantom-purple.png" alt="" aria-hidden="true" class="h-4 w-auto">
-        Open Phantom
+        Buy USDC in Phantom
       </span>
       <span x-show="opening" class="inline-flex items-center gap-2" style="display: none;">
         <span class="cta-spinner" aria-hidden="true"></span>
-        Opening&hellip;
+        Opening Phantom&hellip;
       </span>
     </button>
-
-    <%# The honest outcome line. Phantom cannot be made to open on demand when
-        it already trusts this site, so when that happens the card says so and
-        points at the one thing that always works, rather than leaving a button
-        that appears to do nothing. %>
-    <p x-show="didNotOpen" style="display: none;" data-phantom-open-noop
-       class="text-[11px] text-muted mt-1.5 text-center">
-      Phantom is already connected here, so it stayed shut &mdash; use the
-      toolbar icon below.
-    </p>
     <p x-show="openError" x-text="openError" style="display: none;"
        data-phantom-open-error
        class="text-[11px] text-red-400 mt-1.5 text-center"></p>
