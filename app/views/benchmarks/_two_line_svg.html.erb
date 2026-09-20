@@ -1,4 +1,4 @@
-<%# locals: (lines:, rows_by_factor:, teams:, y_max:, compact:) %>
+<%# locals: (lines:, rows_by_factor:, teams:, y_max:, y_min:, compact:) %>
 <%#
     One render of the two-line chart. `compact` picks the geometry: the narrow
     frame drops the end labels (the legend names the lines) and buys back that
@@ -20,8 +20,15 @@
 <% plot_w = width - pad[:left] - pad[:right] %>
 <% plot_h = height - pad[:top] - pad[:bottom] %>
 <% x_for = ->(rank) { pad[:left] + (teams == 1 ? 0 : (rank - 1).to_f / (teams - 1) * plot_w) } %>
-<% y_for = ->(score) { pad[:top] + plot_h - ((score - 1.0) / (y_max - 1.0) * plot_h) } %>
-<% gridlines = (10..(y_max * 10).round).step(5).map { |tenth| tenth / 10.0 } %>
+<%# y_min is normally 1.0 — the curve's floor — and drops below it only when a
+    hand-edited price does. Reading it from the caller rather than hardcoding
+    1.0 is what keeps such a dot on the canvas. %>
+<% y_for = ->(score) { pad[:top] + plot_h - ((score - y_min) / (y_max - y_min) * plot_h) } %>
+<%# Ticks stay on .0 and .5 whatever the domain: start at the first half-step
+    inside it rather than at y_min itself, or a 0.6 floor would label 0.6, 1.1,
+    1.6 and read as a different scale than the prices below. %>
+<% first_tick = ((y_min * 10).ceil / 5.0).ceil * 5 %>
+<% gridlines = (first_tick..(y_max * 10).round).step(5).map { |tenth| tenth / 10.0 } %>
 <% rank_ticks = (compact ? [1, (teams / 2.0).round, teams] : [1, (teams / 4.0).round, (teams / 2.0).round, (teams * 0.75).round, teams]).uniq %>
 
 <svg viewBox="0 0 <%= width %> <%= height %>" class="w-full h-auto" role="img"

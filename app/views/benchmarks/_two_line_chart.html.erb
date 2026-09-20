@@ -24,8 +24,22 @@
 <% teams = team_rows.size %>
 <% lines = benchmark_lines(slate, teams) %>
 <% if teams > 1 && lines.first.points.any? %>
-  <% top_score = lines.flat_map { |line| line.points.map(&:turf_score) }.max %>
-  <% y_max = [top_score.ceil(1), 2.0].max %>
+  <%# THE DOMAIN COVERS THE DOTS, NOT JUST THE LINES — and that is the whole
+      point of the dots. A price is written from the admin board through
+      update_turf_scores with no bound, so a hand-edited multiplier can sit
+      above the top of its line or below x1.0. Sized to the lines alone, SVG's
+      own overflow clipped exactly those marks: the biggest mispricings were the
+      ones dropped off the canvas, while the partial's comment promised they
+      were "exactly the thing worth seeing". Both ends, so a 0.6x is as visible
+      as a 3.5x. %>
+  <% curve = lines.flat_map { |line| line.points.map(&:turf_score) } %>
+  <% dots = team_rows.filter_map { |row| row.turf_score&.to_f } %>
+  <%# A dot that OUTRUNS its line gets a tenth of headroom, so an outlier sits
+      inside the frame rather than flush against it (a 0.6x otherwise lands in
+      the rank labels). The ordinary chart is unchanged: when the lines define
+      the bounds, this adds nothing. %>
+  <% y_max = [([curve.max] + [dots.max.to_f + 0.1].select { dots.max.to_f > curve.max }).max.ceil(1), 2.0].max %>
+  <% y_min = [([curve.min] + [dots.min.to_f - 0.1].select { dots.min.to_f < curve.min }).min.floor(1), 1.0].min %>
   <% rows_by_factor = team_rows.group_by { |row| row.game_factor > 1 ? "bye" : "full" } %>
 
   <figure class="card p-4 mb-6" data-testid="benchmarks-chart">
@@ -57,11 +71,11 @@
         lines. Same helper, same points; only the frame changes. %>
     <div class="sm:hidden">
       <%= render "benchmarks/two_line_svg", lines: lines, rows_by_factor: rows_by_factor,
-            teams: teams, y_max: y_max, compact: true %>
+            teams: teams, y_max: y_max, y_min: y_min, compact: true %>
     </div>
     <div class="hidden sm:block">
       <%= render "benchmarks/two_line_svg", lines: lines, rows_by_factor: rows_by_factor,
-            teams: teams, y_max: y_max, compact: false %>
+            teams: teams, y_max: y_max, y_min: y_min, compact: false %>
     </div>
   </figure>
 <% end %>

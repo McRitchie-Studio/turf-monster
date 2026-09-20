@@ -171,6 +171,63 @@ class BenchmarksPageTest < ActionDispatch::IntegrationTest
     assert_match(/2 games · bye runs 1\.5x to 3\.0x/, label)
   end
 
+  # A price is written from the admin board with no bound (slates_controller's
+  # update_turf_scores), and the dots exist to reveal exactly such an edit. Sized
+  # to the LINES alone, the chart clipped them — so the biggest mispricings were
+  # the ones it dropped. These assert on COORDINATES, not on title text: the old
+  # guard used 2.7, inside the domain, and could not have caught this.
+  test "a hand-edited price above its line still lands inside the plot" do
+    @span.slate_matchups.where(team_slug: "team-b").update_all(turf_score: 3.5)
+
+    get benchmarks_path(slug: @span.slug)
+
+    assert_response :success
+    assert_operator dot_y_for("Team B"), :>=, 0, "a 3.5x must not be clipped off the top"
+    assert_operator dot_y_for("Team B"), :<=, 250
+  end
+
+  test "a hand-edited price below the floor still lands inside the plot" do
+    @span.slate_matchups.where(team_slug: "team-b").update_all(turf_score: 0.6)
+
+    get benchmarks_path(slug: @span.slug)
+
+    assert_response :success
+    assert_operator dot_y_for("Team B"), :<=, 250, "a 0.6x must not be clipped off the bottom"
+    assert_operator dot_y_for("Team B"), :>=, 0
+  end
+
+  test "the axis still reads in half steps when a low edit widens the domain" do
+    @span.slate_matchups.where(team_slug: "team-b").update_all(turf_score: 0.6)
+
+    get benchmarks_path(slug: @span.slug)
+
+    labels = css_select("[data-testid=benchmarks-chart] text").map(&:text).grep(/x\z/)
+    assert_includes labels, "1.0x"
+    assert labels.all? { |label| (label.to_f * 10).round % 5 == 0 },
+           "ticks must stay on .0 and .5, not follow the floor: #{labels.inspect}"
+  end
+
+  # The dash is not decoration: on the compact render the end labels are gone,
+  # so it is the only per-mark channel distinguishing the two lines. Deleting it
+  # left every other test in the repo green.
+  test "the bye line is dashed, so identity never rests on colour alone" do
+    get benchmarks_path(slug: @span.slug)
+
+    dashed = css_select("[data-testid=benchmarks-chart] polyline").select { |node| node["stroke-dasharray"].present? }
+    assert_equal 2, dashed.size, "one dashed bye line per render (narrow + wide)"
+    assert_equal ["9 5", "9 5"], dashed.map { |node| node["stroke-dasharray"] }
+    legend_dash = css_select("[data-testid=benchmarks-chart-legend] line").filter_map { |n| n["stroke-dasharray"] }
+    assert_equal ["9 5"], legend_dash, "the legend swatch carries the same dash"
+  end
+
+  def dot_y_for(team_name)
+    circle = css_select("[data-testid=benchmarks-chart] circle").find do |node|
+      node.text.include?(team_name)
+    end
+    assert circle, "no dot rendered for #{team_name}"
+    circle["cy"].to_f
+  end
+
   # --- the query budget ----------------------------------------------------
 
   # The page used to ask each span slate for its own first kickoff, so its query
