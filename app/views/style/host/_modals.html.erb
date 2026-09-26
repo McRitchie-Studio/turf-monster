@@ -1,0 +1,45 @@
+<%#  THROWAWAY DEMO STUB - not for commit.
+
+     Stands up the studio-engine style-guide host seam (task
+     host-style-section-seam) so the seam can be clicked before it ships. The
+     real Turf Monster section is a separate task; this file exists only to
+     prove the seam fires and that a card opened here opens the app's REAL
+     modal. Delete it, and revert the path: override on the studio-engine line
+     in the Gemfile, before doing anything else in this worktree. %>
+<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+  <%= render "style/modal_specimen",
+        label: "Wallet setup",
+        reference: "Open the wallet-setup modal - this app's own web3 onboarding step.",
+        open_expr: "$store.modals.open('wallet-setup', { returnUrl: window.location.href })",
+        glow_when: "$store.modals.current() && $store.modals.current().id === 'wallet-setup'" do %>
+    <div class="w-40 space-y-2">
+      <div class="h-2 w-24 rounded bg-inset"></div>
+      <div class="h-8 rounded-lg border border-subtle bg-surface-alt"></div>
+      <div class="h-7 rounded-lg" style="background: var(--color-primary)"></div>
+    </div>
+  <% end %>
+
+  <%= render "style/modal_specimen",
+        label: "It begins",
+        reference: "Open the it-begins modal - the contest kickoff card.",
+        open_expr: "$store.modals.open('it-begins')",
+        glow_when: "$store.modals.current() && $store.modals.current().id === 'it-begins'" do %>
+    <div class="w-40 space-y-2 text-center">
+      <div class="mx-auto h-10 w-10 rounded-full" style="background: var(--color-secondary)"></div>
+      <div class="mx-auto h-2 w-28 rounded bg-inset"></div>
+      <div class="mx-auto h-2 w-20 rounded bg-inset"></div>
+    </div>
+  <% end %>
+
+  <%= render "style/modal_specimen",
+        label: "Network guard",
+        reference: "Open the network-guard modal - the wrong-cluster warning.",
+        open_expr: "$store.modals.open('network-guard')",
+        glow_when: "$store.modals.current() && $store.modals.current().id === 'network-guard'" do %>
+    <div class="w-40 space-y-2">
+      <div class="h-6 w-6 rounded-full" style="background: var(--color-warning)"></div>
+      <div class="h-2 w-32 rounded bg-inset"></div>
+      <div class="h-2 w-24 rounded bg-inset"></div>
+    </div>
+  <% end %>
+</div>
