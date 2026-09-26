@@ -243,6 +243,25 @@ module TurfMonster
         data = manifest.read
         say "Step 3 · run the preseason for #{data['contest_slug']}"
 
+        # LOCK BEFORE THE GAMES PLAY. A contest locks at kickoff and then the
+        # games happen — doing it the other way leaves the board open while its
+        # fixtures conclude, and `Contest#live?` is `locked? && !settled?`, so
+        # the per-contest LIVE PAGE — the one built for watching this — redirects
+        # for the entire watchable window. Step 1 sets the lock hours out so the
+        # cast can enter; this is where that stops being true.
+        lock_contest(data.fetch("contest_slug"))
+
+        # A PACED RUN MUST NOT POLL FIRST when the slate already holds its goals.
+        # The poll writes the whole week in one burst, so the operator watches a
+        # finished board for ~3 minutes before the replay clears it and starts
+        # over — a spoiler followed by a rewind. The replay captures, clears and
+        # re-lays what is already there, so on a slate that has been fetched
+        # before, the fetch is not just redundant, it is the thing that ruins it.
+        if pace.positive? && slate_already_scored?
+          say "  slate already holds its real plays — skipping the fetch and replaying from a clean board"
+          return replay(pace)
+        end
+
         if reset
           shift = data["kickoff_shift_seconds"].to_i
 
@@ -299,6 +318,27 @@ module TurfMonster
       #
       # It runs entirely on the dyno, in ONE invocation, and streams. A version
       # that reached back to Rails per play would cost a dyno per touchdown.
+      # Does the slate already carry the real Goal rows a replay can re-lay?
+      def slate_already_scored?
+        remote.call(<<~RUBY).fetch("goals").positive?
+          slate = Slate.find_by!(name: #{SLATE_NAME.inspect})
+          slugs = slate.slate_matchups.pluck(:game_slug).compact.uniq
+          emit(goals: Goal.where(game_slug: slugs).count)
+        RUBY
+      end
+
+      def lock_contest(slug)
+        locked = remote.call(<<~RUBY)
+          contest = Contest.find_by!(slug: #{slug.inspect})
+          unless contest.locked?
+            Solana::Vault.new.set_contest_lock_time(contest.slug, Time.current.to_i)
+            contest.update!(starts_at: Time.current)
+          end
+          emit(locked: contest.reload.locked?, live: contest.live?)
+        RUBY
+        say "  contest locked: #{locked['locked']} · live page: #{locked['live'] ? 'open' : 'closed'}"
+      end
+
       def replay(pace)
         say ""
         say "  replaying #{POLL_SLOT} at #{pace}s per scoring play — watch https://#{host}/live"
