@@ -30,6 +30,13 @@
 # Ruled out: the env (the misses below ran with the fixed CHILD_ENV). Not needed to
 # explain any miss: another thread's malloc while Fiddle drops the GVL (every
 # labelled miss had a wrong-size fill, and every run with matching fills aborted).
+#
+# THE SAME CAUSE, FROM THE OTHER SIDE (task ci-cause-studio-engine-cinativeabortreporttest).
+# Engine Consumer CI run 46180551103 failed the control with exit 3, the helper's own
+# "victim went to the tcache" line: this time VICTIM was the 64-byte chunk, so no
+# malloc(40) fill matched it and its tcache bin stayed empty. Size-matching only moved
+# the dependency on heap layout. The fastbin children now run with the tcache off
+# (FASTBIN_ENV), so a freed victim is a fastbin chunk whatever its size.
 require "minitest/autorun"
 require "open3"
 require "pty"
@@ -145,39 +152,31 @@ class CiNativeAbortReportTest < Minitest::Test
   # The report must name the Ruby method before anything in it can deadlock in malloc,
   # and the alarm must end the process if it does.
   #
-  # WHY THE FILLS ARE SIZE-MATCHED (task turf-fastbin-control-deterministic). Engine
-  # Consumer CI run 42960720634 failed the bare control with exit 0, no signal and an
-  # empty stderr: no abort at all. In the lane image (Ruby 3.3.11, glibc 2.39, amd64
-  # under emulation) the old helper missed in 2 of 200 looped runs, each with exit 0.
-  # Labelling every chunk showed why: in each miss, one of the seven malloc(40) fills
-  # came back with chunk header 0x41 (a 64-byte chunk reused whole from a free chunk
-  # too small to split), not 0x31. Its free went to the 64-byte tcache bin, so victim's
-  # 48-byte bin held six, victim filled it as the seventh, and no fastbin chunk was
-  # left to consolidate. In a 300-run labelled loop both misses had such a fill and
-  # all 298 aborts had none. Which free chunks Ruby leaves behind decides it, so the
-  # miss rate depends on heap layout. Now the fills are chosen by malloc_usable_size
-  # to match victim, and the helper checks victim missed the tcache (tcache_put writes
-  # a key into the chunk) or says so and exits 3. The fixed helper aborted in 600 of
-  # 600 runs in that image (two loops of 300).
+  # WHY THE TCACHE IS OFF. glibc frees a small chunk into the thread's tcache until its
+  # bin holds tcache_count (7) chunks; only then into a fastbin. The helper used to fill
+  # victim's bin with seven malloc(40) chunks first, and that depends on heap layout:
+  # malloc(40) returns a 48-byte chunk, or a 64-byte one reused whole from a free chunk
+  # too small to split (header 0x41, not 0x31).
+  #   - A FILL was 64 bytes (run 42960720634, exit 0; 2 of 200 lane-image runs): victim's
+  #     bin held six, victim made seven, no fastbin chunk, no abort.
+  #   - VICTIM was 64 bytes (run 46180551103, exit 3): no fill matched it, its bin stayed
+  #     empty, and the helper's check below caught it in the tcache.
+  # Ruby's own free chunks decide which, so no fill scheme is deterministic. With
+  # GLIBC_TUNABLES=glibc.malloc.tcache_count=0 every free of victim (48 or 64 bytes,
+  # both under the 128-byte fastbin limit) goes to a fastbin, so there are no fills.
+  # The check that victim missed the tcache (tcache_put writes a key into the chunk)
+  # stays: if the tunable is ever ignored, the helper says so and exits 3. The shaped
+  # heap below reproduces the 64-byte victim on purpose.
   FASTBIN_C = <<~C
-    #include <malloc.h>
     #include <stdint.h>
     #include <stdlib.h>
     #include <string.h>
     #include <unistd.h>
     void corrupt_fastbin_and_consolidate(void) {
-      void *victim = malloc(40);
-      size_t size = malloc_usable_size(victim);   /* the bin victim is freed into */
-      void *guard = malloc(40);
-      void *fill[7];
-      int n = 0;
-      for (int tries = 0; n < 7 && tries < 1000; tries++) {
-        void *p = malloc(40);                      /* a reused chunk can be bigger */
-        if (malloc_usable_size(p) == size) fill[n++] = p;
-      }
-      for (int i = 0; i < n; i++) free(fill[i]);  /* fill victim's own tcache bin */
+      void *victim = malloc(40);                   /* 48 bytes, or 64 reused whole */
+      void *guard = malloc(40);                    /* keeps victim off the top chunk */
       memset(victim, 0, 16);
-      free(victim);                                /* so this one is a fastbin chunk */
+      free(victim);                                /* tcache off: a fastbin chunk */
       if (((uintptr_t *)victim)[1] != 0) {         /* tcache_put wrote its key here */
         static const char m[] = "fastbin helper: victim went to the tcache, not a fastbin\\n";
         write(2, m, sizeof m - 1);
@@ -236,7 +235,7 @@ class CiNativeAbortReportTest < Minitest::Test
   # Consumer CI run 46180551103 failed the control with exit 3: "victim went to the
   # tcache, not a fastbin". victim = malloc(40) is not always a 48-byte chunk: when a
   # free 64-byte chunk is the best fit, malloc hands it over whole (a 16-byte remainder
-  # is too small to split). The fills, also malloc(40), are 48-byte chunks, so none
+  # is too small to split). The old fills, also malloc(40), were 48-byte chunks, so none
   # matched victim's size, victim's 64-byte tcache bin stayed empty, and free(victim)
   # went there. This builds that heap on purpose, in a plain C process (no Ruby, so the
   # layout is fixed), and runs the helper with the env every fastbin child gets.
@@ -308,8 +307,9 @@ class CiNativeAbortReportTest < Minitest::Test
   # variable an earlier test left behind.
   CHILD_ENV = { "PATH" => "/usr/local/bin:/usr/bin:/bin", "LANG" => "C.UTF-8" }.freeze
 
-  # What every fastbin child adds to CHILD_ENV.
-  FASTBIN_ENV = {}.freeze
+  # What every fastbin child adds to CHILD_ENV: no tcache, so a freed victim is a
+  # fastbin chunk whatever size malloc gave it (see FASTBIN_C).
+  FASTBIN_ENV = { "GLIBC_TUNABLES" => "glibc.malloc.tcache_count=0" }.freeze
 
   # A new session, so the child has no controlling terminal and shares no process
   # group with the suite: a signal sent to the worker's group cannot reach it. The
