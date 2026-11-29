@@ -194,13 +194,13 @@ class CiNativeAbortReportTest < Minitest::Test
     with_shim do |so, dir|
       crash = fastbin_crash(dir)
 
-      out, mute, bare = run_child({}, crash)
+      out, mute, bare = run_child(FASTBIN_ENV, crash)
       assert_includes mute, CONSOLIDATE_ABORT, "control: the real abort. #{child(bare, out, mute)}"
       assert_equal Signal.list.fetch("ABRT"), bare.termsig, "control: #{child(bare, out, mute)}"
 
       alarm = 3
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      out, report, shimmed = run_child({ "LD_PRELOAD" => so, "NATIVE_ABORT_REPORT_ALARM" => alarm.to_s }, crash)
+      out, report, shimmed = run_child(FASTBIN_ENV.merge("LD_PRELOAD" => so, "NATIVE_ABORT_REPORT_ALARM" => alarm.to_s), crash)
       elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
 
       assert_operator elapsed, :<, alarm + 10, "the process must end within the alarm, not hang the job"
@@ -223,12 +223,60 @@ class CiNativeAbortReportTest < Minitest::Test
     with_shim do |_so, dir|
       crash = fastbin_crash(dir)
       err_path = File.join(dir, "tty-run.err")
-      status, tty_out = run_under_tty(err_path, crash)
+      status, tty_out = run_under_tty(err_path, crash, FASTBIN_ENV)
       err = File.read(err_path)
 
       refute_includes tty_out, "no controlling tty", "the launcher must have a controlling terminal: #{tty_out}"
       assert_equal Signal.list.fetch("ABRT"), status.termsig, child(status, tty_out, err)
       assert_includes err, CONSOLIDATE_ABORT, "with a tty open, glibc still writes to stderr. #{child(status, tty_out, err)}"
+    end
+  end
+
+  # [unit] REGRESSION (task ci-cause-studio-engine-cinativeabortreporttest). Engine
+  # Consumer CI run 46180551103 failed the control with exit 3: "victim went to the
+  # tcache, not a fastbin". victim = malloc(40) is not always a 48-byte chunk: when a
+  # free 64-byte chunk is the best fit, malloc hands it over whole (a 16-byte remainder
+  # is too small to split). The fills, also malloc(40), are 48-byte chunks, so none
+  # matched victim's size, victim's 64-byte tcache bin stayed empty, and free(victim)
+  # went there. This builds that heap on purpose, in a plain C process (no Ruby, so the
+  # layout is fixed), and runs the helper with the env every fastbin child gets.
+  SHAPED_HEAP_C = <<~C
+    #include <malloc.h>
+    #include <stdio.h>
+    #include <stdlib.h>
+    void corrupt_fastbin_and_consolidate(void);
+    int main(int argc, char **argv) {
+      void *big[8], *sep[8];
+      for (int i = 0; i < 8; i++) { big[i] = malloc(168); sep[i] = malloc(24); }  /* 176-byte chunks, kept apart */
+      for (int i = 0; i < 8; i++) free(big[i]);   /* past the tcache: free 176-byte chunks */
+      void *cut = malloc(104);                    /* a 112-byte chunk split off one: 64 bytes stay free */
+      if (argc > 1) {                             /* "probe": what the helper's malloc(40) gets */
+        fprintf(stderr, "shaped heap: malloc(40) usable %zu\\n", malloc_usable_size(malloc(40)));
+        return 0;
+      }
+      corrupt_fastbin_and_consolidate();          /* its victim = malloc(40) takes the 64-byte chunk whole */
+      (void)cut; (void)sep; (void)argv;
+      return 0;
+    }
+  C
+
+  def test_the_fastbin_helper_aborts_when_victim_is_a_larger_chunk
+    with_shim do |_so, dir|
+      helper = File.join(dir, "fastbin.c")
+      main = File.join(dir, "shaped.c")
+      bin = File.join(dir, "shaped")
+      File.write(helper, FASTBIN_C)
+      File.write(main, SHAPED_HEAP_C)
+      _, err, st = Open3.capture3("cc", "-O0", "-o", bin, main, helper)
+      assert st.success?, "the shaped-heap program must compile: #{err}"
+
+      env = CHILD_ENV.merge(FASTBIN_ENV)
+      out, err, st = Open3.capture3(env, bin, "probe", unsetenv_others: true)
+      assert_includes err, "shaped heap: malloc(40) usable 56", "the heap must reproduce the CI miss: #{child(st, out, err)}"
+
+      out, err, st = Open3.capture3(env, bin, unsetenv_others: true)
+      assert_includes err, CONSOLIDATE_ABORT, "a 64-byte victim must still reach a fastbin. #{child(st, out, err)}"
+      assert_equal Signal.list.fetch("ABRT"), st.termsig, child(st, out, err)
     end
   end
 
@@ -260,6 +308,9 @@ class CiNativeAbortReportTest < Minitest::Test
   # variable an earlier test left behind.
   CHILD_ENV = { "PATH" => "/usr/local/bin:/usr/bin:/bin", "LANG" => "C.UTF-8" }.freeze
 
+  # What every fastbin child adds to CHILD_ENV.
+  FASTBIN_ENV = {}.freeze
+
   # A new session, so the child has no controlling terminal and shares no process
   # group with the suite: a signal sent to the worker's group cannot reach it. The
   # launcher then execs the child in place, so the status is the child's own.
@@ -275,8 +326,8 @@ class CiNativeAbortReportTest < Minitest::Test
                    unsetenv_others: true)
   end
 
-  def run_under_tty(err_path, script)
-    env = CHILD_ENV.merge("HOME" => Dir.tmpdir)
+  def run_under_tty(err_path, script, extra = {})
+    env = CHILD_ENV.merge("HOME" => Dir.tmpdir).merge(extra)
     PTY.spawn(env, RbConfig.ruby, "-e", WITH_TTY, err_path, RbConfig.ruby, "-e", script, unsetenv_others: true) do |r, w, pid|
       w.close
       out = +""
