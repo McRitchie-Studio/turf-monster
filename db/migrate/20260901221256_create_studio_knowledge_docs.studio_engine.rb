@@ -22,7 +22,7 @@ class CreateStudioKnowledgeDocs < ActiveRecord::Migration[7.2]
       t.date :document_date
       # inbox -> filed -> superseded. Uploads land as inbox for agent triage.
       t.string :status, null: false, default: "inbox"
-      # Per-agent access map: {"samson" => "full", "dawn" => "aware"}.
+      # Per-agent access map: {"mason" => "full", "hank" => "aware"}.
       # "aware" = the agent knows the document exists and gets the safe summary,
       # not the contents; absent agents default to "none".
       t.jsonb :access, null: false, default: {}

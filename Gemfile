@@ -9,7 +9,8 @@ gem "propshaft"
 # Use postgresql as the database for Active Record
 gem "pg", "~> 1.1"
 # Use the Puma web server [https://github.com/puma/puma]
-gem "puma", ">= 5.0"
+# 7.2.3 is the security floor; Puma 8 is a separate decision.
+gem "puma", "~> 7.2", ">= 7.2.3"
 # Use JavaScript with ESM import maps [https://github.com/rails/importmap-rails]
 gem "importmap-rails"
 # Hotwire's SPA-like page accelerator [https://turbo.hotwired.dev]
@@ -37,15 +38,19 @@ gem "tzinfo-data", platforms: %i[ mswin mswin64 mingw x64_mingw jruby ]
 gem "bootsnap", require: false
 
 # Use Active Storage variants [https://guides.rubyonrails.org/active_storage_overview.html#transforming-images]
-gem "image_processing", "~> 1.2"
+# 2.0.3 is the security floor. image_processing 2 supplies NEITHER processor gem, so
+# both are declared here. mini_magick is the one this app renders with
+# (config/application.rb); without it every variant raises.
+gem "image_processing", "~> 2.0", ">= 2.0.3"
+gem "mini_magick", "~> 5.0"
 # Declared DIRECTLY rather than left to image_processing to supply it. Active
 # Storage hardens libvips against untrusted content by calling
 # Vips.block_untrusted(true), but only when `require "ruby-vips"` succeeds
 # (activestorage/lib/active_storage/vips.rb). If the gem ever leaves the bundle
 # that require fails, VIPS_AVAILABLE flips to false, and the hardening silently
 # never runs — the app still boots and still handles images through mini_magick,
-# so nothing reports the loss. image_processing 1.14 happens to pull ruby-vips
-# in; 2.0 declares no such dependency, so bumping it alone would delete the gem.
+# so nothing reports the loss. image_processing 1.14 happened to pull ruby-vips
+# in; 2.0 declares no such dependency, so this line is what keeps the gem.
 # 2.2.1 is the floor that has block_untrusted.
 #
 # `require: false` is LOAD-BEARING, not tidiness. ruby-vips binds the libvips C
@@ -62,6 +67,9 @@ group :development, :test do
 
   # Static analysis for security vulnerabilities [https://brakemanscanner.org/]
   gem "brakeman", require: false
+
+  # Audits gems for known security defects (config/bundler-audit.yml holds the ignore list)
+  gem "bundler-audit", require: false
 
   # Omakase Ruby styling [https://github.com/rails/rubocop-rails-omakase/]
   gem "rubocop-rails-omakase", require: false
@@ -91,7 +99,7 @@ end
 gem "dotenv-rails", groups: [:development, :test]
 gem "tailwindcss-rails", "~> 4.5"
 # Sidekiq + scheduled jobs (Reconciler cron, ATA ensure jobs, deposit jobs)
-gem "sidekiq-cron", "~> 1.12"
+gem "sidekiq-cron", "~> 2.4"
 
 # Sentry — production error monitoring. ErrorLog.capture! fans out to Sentry
 # when SENTRY_DSN env var is set. No-op if absent.

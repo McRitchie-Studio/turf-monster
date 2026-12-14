@@ -37,7 +37,7 @@ permissions:
   packages: read
 
 jobs:
-  # THE STATIC LANE — brakeman, importmap audit and rubocop in ONE job.
+  # THE STATIC LANE — brakeman, bundler-audit, importmap audit and rubocop in ONE job.
   #
   # These were three jobs doing identical setup (checkout, await-gem-propagation, ruby) and
   # then running one command each. Merged, the setup is paid once instead of three times.
@@ -50,10 +50,10 @@ jobs:
   # jobs (scan×2, lint, test, playwright×3, e2e_executed_set) against a ~20-job account
   # ceiling that two PRs in flight already approach.
   #
-  # `if: always()` ON THE SECOND AND THIRD CHECKS is load-bearing. As separate jobs all
+  # `if: always()` ON EVERY CHECK AFTER THE FIRST is load-bearing. As separate jobs all
   # three ran regardless of each other's verdict. In one job a failing step stops the rest
   # by default — so a brakeman finding would hide every rubocop offence in the same run, and
-  # you would fix, push, and wait a full lane to meet the next one. With always() all three
+  # you would fix, push, and wait a full lane to meet the next one. With always() they all
   # run and the job still reports RED if any failed, so a single run tells you everything
   # that is wrong. It is not an opt-out: always() can only FORCE a step, never exclude one,
   # which is why test/lib/ci_workflow_triggers_test.rb permits it and refuses every
@@ -78,6 +78,11 @@ jobs:
 
       - name: Scan for common Rails security vulnerabilities using static analysis
         run: bin/brakeman --no-pager
+
+      # --update pulls the newest advisory list first: a stale list reports a false clean.
+      - name: Scan for known security vulnerabilities in gems
+        if: always()
+        run: bin/bundler-audit check --update
 
       - name: Scan for security vulnerabilities in JavaScript dependencies
         if: always()

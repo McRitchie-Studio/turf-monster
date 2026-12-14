@@ -284,7 +284,7 @@ class CiWorkflowTriggersTest < Minitest::Test
   # NOT read TESTOPTS, so an experiment run that way comes back clean and the hole hides.
   NARROWING_ENV_KEYS = %w[TEST TESTOPTS DEFAULT_TEST DEFAULT_TEST_EXCLUDE].freeze
 
-  # ==== THE STATIC LANE — three checks that must not hide each other ==================
+  # ==== THE STATIC LANE — several checks that must not hide each other ==================
   #
   # scan_ruby, scan_js and lint were three jobs paying identical setup to run one command
   # each. Merging them into `static` freed two concurrency slots on a repo that runs eight
@@ -293,13 +293,14 @@ class CiWorkflowTriggersTest < Minitest::Test
   # than trusted. Ported from mcritchie-studio with the lane itself.
   STATIC_CHECKS = {
     "brakeman" => %r{\bbin/brakeman\b},
+    "bundler-audit, on a refreshed advisory list" => %r{\bbin/bundler-audit\s+check\s+--update\b},
     "importmap audit" => %r{\bbin/importmap\s+audit\b},
     "rubocop" => %r{\bbin/rubocop\b}
   }.freeze
 
-  def test_integration_the_static_lane_still_runs_all_three_checks
+  def test_integration_the_static_lane_still_runs_every_check
     job = jobs_of(File.read(CI_YML))["static"]
-    refute_nil job, "no `static` job in ci.yml — it holds brakeman, importmap audit and rubocop"
+    refute_nil job, "no `static` job in ci.yml — it holds brakeman, bundler-audit, importmap audit and rubocop"
 
     bodies = Array(job["steps"]).grep(Hash).filter_map { |step| step["run"] }.join("\n")
     missing = STATIC_CHECKS.reject { |_name, pattern| bodies.match?(pattern) }.keys
