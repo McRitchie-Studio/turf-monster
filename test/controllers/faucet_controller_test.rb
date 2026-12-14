@@ -247,8 +247,22 @@ class FaucetControllerTest < ActionDispatch::IntegrationTest
     original.nil? ? ENV.delete("QA_ENV") : ENV["QA_ENV"] = original
   end
 
+  # The engine records device sessions in production but not under test, so a
+  # plain log_in_as leaves a cookie with no session id. A production request
+  # signs that cookie out: the engine's grace for such cookies
+  # (Studio::UserSession.legacy_grace_until) ended 2026-12-08. See studio-engine
+  # docs/DEVICE_SESSIONS.md, "Cookies from before this change".
+  # Recording the sign-in gives the cookie the id a real one carries.
+  def log_in_with_device_session(user)
+    recorded = Studio::UserSession.record_in_test
+    Studio::UserSession.record_in_test = true
+    log_in_as(user)
+  ensure
+    Studio::UserSession.record_in_test = recorded
+  end
+
   test "claim is refused on live production (Rails production, QA_ENV unset)" do
-    log_in_as(@user)
+    log_in_with_device_session(@user)
 
     with_production_env do
       with_qa_env(nil) do
@@ -265,7 +279,7 @@ class FaucetControllerTest < ActionDispatch::IntegrationTest
   end
 
   test "claim mints on a QA app (Rails production, QA_ENV=true)" do
-    log_in_as(@user)
+    log_in_with_device_session(@user)
 
     mock_vault = Minitest::Mock.new
     mock_vault.expect :ensure_ata, { ata: "fake_ata", created: false, signature: nil }, [String], mint: String
