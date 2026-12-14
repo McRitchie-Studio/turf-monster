@@ -31,6 +31,9 @@ require "sidekiq-cron"
 # ONLY working signal, because it is the one term that short-circuits before the broken
 # one.
 #
+# sidekiq-cron 2 reads `::ActiveJob::Base`, so its inference now works. The flag stays:
+# it is explicit, and the enqueue test below holds whichever path the gem takes.
+#
 # WHY THIS FILE EXISTS RATHER THAN A COMMENT IN THE YAML. The flags were added correctly
 # on 2026-08-22 (3aa003e), and lost on 2026-08-25 in a merge resolution (4926d38) that
 # took the other side of the file — silently, because nothing executed the schedule. A
@@ -72,7 +75,7 @@ class SidekiqCronScheduleTest < ActiveSupport::TestCase
       klass = config.fetch("class").constantize
       job = Sidekiq::Cron::Job.new(config.merge("name" => "#{name}-test"))
 
-      assert_enqueued_with(job: klass) { job.enque! }
+      assert_enqueued_with(job: klass) { job.enqueue! }
 
       # `last_enqueue_time` IS THE OPERATOR'S OWN CHECK, the one the /admin/jobs Cron
       # page shows and the acceptance criterion names ("verify by effect, not by

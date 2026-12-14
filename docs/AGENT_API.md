@@ -1155,9 +1155,8 @@ reasoning: [`RATE_LIMITING.md`](RATE_LIMITING.md).
   the protocol. `initialize` may not be part of one.
 - **Capabilities:** `tools` only. No resources, prompts, logging or completions.
 - **No library.** The server is about 600 lines, comments included, in `app/services/agent_mcp/`.
-  The `mcp` gem is in the lockfile only as a development dependency of rubocop.
-  It is not in the production bundle, and its transport is built around
-  sessions and event streams this endpoint does not have.
+  The `mcp` gem is not in the bundle: its transport is built around sessions and
+  event streams this endpoint does not have.
 
 ### Clients tested
 

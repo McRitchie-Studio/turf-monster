@@ -23,8 +23,8 @@
 # the last ~12 runs per lane, not guessed:
 #
 #   e2e_executed_set                                 0-1 min
-#   static (brakeman + importmap + rubocop)          1-2 min  (was scan_ruby /
-#                                                    scan_js / lint, three jobs
+#   static (brakeman + bundler-audit + importmap +   1-2 min  (was scan_ruby /
+#     rubocop)                                       scan_js / lint, three jobs
 #                                                    at 0-1 min each until they
 #                                                    merged to free two slots)
 #   island_animator                                  0-2 min

@@ -9,12 +9,12 @@
 #
 # `active_job: true` IS MANDATORY on every entry whose class is an ApplicationJob, and
 # it is not the belt-and-braces it looks like. sidekiq-cron also tries to INFER
-# ActiveJob from the class, and on Sidekiq 7 that inference can never succeed: the gem
-# resolves a bare `ActiveJob::Base` from inside `module Sidekiq::Cron::Job`, where Ruby
-# finds Sidekiq's own `Sidekiq::ActiveJob` first — which has no `Base`. The flag is the
-# only term that survives. Omit it and the tick calls `perform_async` on an
-# ActiveJob::ConfiguredJob, which raises at ENQUEUE, where nothing reaches retry or
-# dead and every dashboard still reads healthy.
+# ActiveJob from the class, and under sidekiq-cron 1.x on Sidekiq 7 that never worked:
+# it read a bare `ActiveJob::Base` inside `module Sidekiq::Cron::Job`, where Ruby found
+# `Sidekiq::ActiveJob` first — which has no `Base`. The tick then called `perform_async`
+# on an ActiveJob::ConfiguredJob and raised at ENQUEUE, where nothing reaches retry or
+# dead and every dashboard still reads healthy. sidekiq-cron 2 infers correctly, but a
+# silent failure that bad is not left to inference: the flag stays.
 #
 # Measured: all four entries carried the flag from 2026-08-22 (3aa003e) until a merge
 # resolution dropped them on 2026-08-25 (4926d38), and no scheduled job ran in either
