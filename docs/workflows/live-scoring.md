@@ -23,7 +23,7 @@ what it refuses to do.
 > (with Prism) and from inline JS in `.erb`, and a script with no extension gets
 > neither. One citation — the `config/schedule.yml` header — is a deliberate comment
 > citation, kept because the mechanism it explains (`active_job: true`, and why
-> `sidekiq-cron` cannot infer it) has no definition to point at.
+> `sidekiq-cron` is not left to infer it) has no definition to point at.
 >
 > **Cited since 2026-09-09.** Until then this document named its symbols and pointed
 > at none of them, which made it invisible to the guard rather than weakly checked.
@@ -196,9 +196,9 @@ second exists because the first can fail silently.
 | `nfl_live_poll` | `*/5 * * * *` | `Nfl::LivePollJob#perform` (`app/jobs/nfl/live_poll_job.rb:47-59`) | One cycle against the slot ESPN considers current, so contests re-score with nobody watching |
 | `nfl_silent_gap_check` | `37 */6 * * *` | `Nfl::SilentGapCheckJob#perform` (`app/jobs/nfl/silent_gap_check_job.rb:26-44`) | Detects a slot FINAL at the source carrying zero goals here — the failure the poller cannot report about itself |
 
-**Both entries carry `active_job: true`**, which on Sidekiq 7 is the only signal
-that works — `sidekiq-cron`'s own ActiveJob inference can never succeed, and an
-entry missing the flag raises at ENQUEUE where no dashboard shows it. The
+**Both entries carry `active_job: true`**. Under `sidekiq-cron` 1.x it was the only
+signal that worked: an entry missing the flag raised at ENQUEUE, where no dashboard
+shows it. Version 2 infers ActiveJob correctly, and the flag stays required. The
 schedule's own header comment carries the mechanism (`config/schedule.yml:1`),
 and `test/initializers/sidekiq_cron_schedule_test.rb` proves every entry
 ENQUEUES rather than merely parsing.

@@ -1,0 +1,5 @@
+# Config for bin/bundler-audit, which checks every gem in Gemfile.lock against the Ruby
+# advisory database. Update the gem first. Ignore an advisory only while no fixed
+# version exists, and say why on its line.
+
+ignore: []

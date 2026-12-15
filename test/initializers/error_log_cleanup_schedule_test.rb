@@ -31,7 +31,7 @@ class ErrorLogCleanupScheduleTest < ActiveSupport::TestCase
   test "a tick enqueues the job with its default retention" do
     job = Sidekiq::Cron::Job.new(schedule.fetch(ENTRY).merge("name" => "#{ENTRY}-test"))
 
-    assert_enqueued_with(job: ErrorLogCleanupJob, args: []) { job.enque! }
+    assert_enqueued_with(job: ErrorLogCleanupJob, args: []) { job.enqueue! }
   end
 
   test "no Solid Queue schedule or config remains for the job to drift into" do
