@@ -487,7 +487,7 @@ Studio.configure do |config|
   #
   # FUTURE: a business mailing address goes here once the registered agent / PO
   # box exists. Card-processor underwriters
-  # require one before the applications (docs/underwriting/APPLICATION_ANSWERS.md).
+  # require one before the applications (the application answers, kept in private records).
   # Add it as `address: { street:, city_line: }` with no lat/lng, which gives the
   # Location band and still no map.
   config.site_footer = ->(view) {

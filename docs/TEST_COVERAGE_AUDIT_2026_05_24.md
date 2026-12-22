@@ -5,7 +5,7 @@
 > the active coverage orientation.
 
 **Date:** 2026-05-24
-**Companion to:** [`SECURITY_AUDIT_2026_05_23.md`](SECURITY_AUDIT_2026_05_23.md), [`REFACTOR_AUDIT_2026_05_23.md`](REFACTOR_AUDIT_2026_05_23.md)
+**Companion to:** the 2026-05-23 security audit (kept in private records), [`REFACTOR_AUDIT_2026_05_23.md`](REFACTOR_AUDIT_2026_05_23.md)
 **Scope:** `test/**`, `e2e/**`, CI configuration, fixtures, test infrastructure
 
 ---
