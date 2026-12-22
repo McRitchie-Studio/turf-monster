@@ -18,7 +18,7 @@
 #      stay stable across reseeds.
 #   4. Build the e2e fixture contests (world-cup-2026, nfl-weeks-15-17).
 #      The standard contest keeps its legacy slug but points at NFL Week 17,
-#      which stays pickable through early January 2027. skip_onchain_callback so
+#      kept pickable by Step 1b's date shift. skip_onchain_callback so
 #      the fixtures stay off-chain (real on-chain entry coverage is in
 #      e2e/devnet-smoke.spec.js, which sets up its own fresh PDAs).
 #
@@ -44,6 +44,22 @@ puts "Seeding test database for Playwright (additive overlay)..."
 # which reversed the 2026-06-02 flip) but we
 # wipe + redo them below for deterministic IDs.
 load Rails.root.join("db/seeds.rb")
+
+# ── Step 1b: keep the NFL fixture weeks ahead of the clock ───────────
+# The fixture contests sit on NFL 2026 Weeks 15-17, whose real kickoffs pass
+# (Week 15 locked every card on 2026-12-17). Slide those games forward in
+# WHOLE weeks, so the weekday and the week order hold, until Week 15 opens at
+# least a week after this seed runs. db/seeds.rb writes the real dates back on
+# every run, so this re-applies each time; a date still ahead moves nothing.
+FIXTURE_WEEK_SLATES = Slate.where(name: [15, 16, 17].map { |week| "NFL 2026 Week #{week}" })
+fixture_games = Game.where(slug: SlateMatchup.where(slate: FIXTURE_WEEK_SLATES).select(:game_slug))
+earliest = fixture_games.minimum(:kickoff_at)
+if earliest && earliest < 1.week.from_now
+  shift = ((1.week.from_now - earliest) / 1.week).ceil.weeks
+  fixture_games.where.not(kickoff_at: nil).find_each { |g| g.update_columns(kickoff_at: g.kickoff_at + shift) }
+  FIXTURE_WEEK_SLATES.find_each { |s| s.update_columns(starts_at: s.starts_at + shift) if s.starts_at }
+  puts "Shifted NFL 2026 Weeks 15-17 forward #{shift.in_weeks.to_i} week(s)"
+end
 
 # ── Step 2: wipe test-volatile rows (preserve canonical data) ────────
 # Each table below references User and/or contains state that bleeds
@@ -83,8 +99,8 @@ human = users["alex"]
 
 # ── Step 4: build e2e fixture contests ────────────────────────────────
 # Keep the legacy contest slug used throughout the specs, but use the late NFL
-# slate/name so matchup buttons remain selectable for this QA cycle without
-# rewriting canonical World Cup kickoff dates.
+# slate/name, which Step 1b keeps ahead of the clock, so matchup buttons stay
+# selectable without rewriting canonical World Cup kickoff dates.
 slate = Slate.find_by!(name: "NFL 2026 Week 17")
 
 contest = Contest.new(
