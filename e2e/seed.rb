@@ -22,12 +22,8 @@
 #      the fixtures stay off-chain (real on-chain entry coverage is in
 #      e2e/devnet-smoke.spec.js, which sets up its own fresh PDAs).
 #
-# Before this change e2e/seed.rb was destructive — it deleted Slate +
-# SlateMatchup + Game + Team and rebuilt them with synthetic
-# alphabetical-rank scoring. That clobbered any canonical slates the
-# operator had built via `bin/rails db:seed`, leaving /contests/test1
-# rendering placeholder scores. Now the canonical scoring survives every
-# reseed and Playwright fixtures live alongside it.
+# Before then this seed rebuilt Slate, SlateMatchup, Game and Team with synthetic
+# scoring, which clobbered the canonical slates; now Playwright fixtures sit beside them.
 
 # UNBUFFERED, so a crash names its phase. Under Playwright's webServer and in CI
 # stdout is a pipe, so Ruby buffers it and prints the whole seed log at exit. When
@@ -45,21 +41,9 @@ puts "Seeding test database for Playwright (additive overlay)..."
 # wipe + redo them below for deterministic IDs.
 load Rails.root.join("db/seeds.rb")
 
-# ── Step 1b: keep the NFL fixture weeks ahead of the clock ───────────
-# The fixture contests sit on NFL 2026 Weeks 15-17, whose real kickoffs pass
-# (Week 15 locked every card on 2026-12-17). Slide those games forward in
-# WHOLE weeks, so the weekday and the week order hold, until Week 15 opens at
-# least a week after this seed runs. db/seeds.rb writes the real dates back on
-# every run, so this re-applies each time; a date still ahead moves nothing.
-FIXTURE_WEEK_SLATES = Slate.where(name: [15, 16, 17].map { |week| "NFL 2026 Week #{week}" })
-fixture_games = Game.where(slug: SlateMatchup.where(slate: FIXTURE_WEEK_SLATES).select(:game_slug))
-earliest = fixture_games.minimum(:kickoff_at)
-if earliest && earliest < 1.week.from_now
-  shift = ((1.week.from_now - earliest) / 1.week).ceil.weeks
-  fixture_games.where.not(kickoff_at: nil).find_each { |g| g.update_columns(kickoff_at: g.kickoff_at + shift) }
-  FIXTURE_WEEK_SLATES.find_each { |s| s.update_columns(starts_at: s.starts_at + shift) if s.starts_at }
-  puts "Shifted NFL 2026 Weeks 15-17 forward #{shift.in_weeks.to_i} week(s)"
-end
+# ── Step 1b: Weeks 15-17 ride ahead of the clock (see the file below) ──
+require_relative "seed_fixture_clock"
+E2eFixtureClock.shift_nfl_weeks_ahead!.then { |s| puts "Shifted Weeks 15-17 #{s.in_weeks.to_i} week(s)" }
 
 # ── Step 2: wipe test-volatile rows (preserve canonical data) ────────
 # Each table below references User and/or contains state that bleeds
@@ -148,12 +132,6 @@ begin
   multi_week.update!(onchain_contest_id: nil)
 rescue Nfl::BuildSpanSlate::Error => e
   warn "skipping Weeks 15-17 span contest: #{e.message}"
-end
-
-# Fail here, by name, rather than as a dozen locked-board specs downstream.
-Contest.where(slug: %w[world-cup-2026 nfl-weeks-15-17]).find_each do |fixture|
-  first = fixture.first_kickoff_at
-  raise "e2e seed: #{fixture.slug} first kicks off #{first}, not in the future" unless first&.future?
 end
 
 # ── Wallet overrides ─────────────────────────────────────────────────
@@ -284,6 +262,8 @@ if live_board_teams.size == 6
   puts "Seeded live board: 3 preseason games (created, not restamped)"
 end
 
+
+E2eFixtureClock.assert_contests_ahead!
 
 puts "Seeded: #{User.count} users, #{Team.count} teams, #{Slate.count} slates, " \
      "#{Contest.count} contests, #{SlateMatchup.count} matchups, " \
