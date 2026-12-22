@@ -81,7 +81,10 @@ test.describe("Phantom contest lock", () => {
 
     const picked = await page.evaluate(() => {
       const picker = window.contestLockPicker({ slug: "lock-spec-contest", onchain: true });
-      picker.lockDate = "2026-12-25";
+      // A date a month out in the browser's own calendar: a fixed date passes.
+      const ahead = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+      const pad = (n) => String(n).padStart(2, "0");
+      picker.lockDate = `${ahead.getFullYear()}-${pad(ahead.getMonth() + 1)}-${pad(ahead.getDate())}`;
       picker.lockTime = "16:25";
       const ts = picker.pickedUnix();
       picker.lockViaPhantom();
