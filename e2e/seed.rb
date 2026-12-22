@@ -150,6 +150,12 @@ rescue Nfl::BuildSpanSlate::Error => e
   warn "skipping Weeks 15-17 span contest: #{e.message}"
 end
 
+# Fail here, by name, rather than as a dozen locked-board specs downstream.
+Contest.where(slug: %w[world-cup-2026 nfl-weeks-15-17]).find_each do |fixture|
+  first = fixture.first_kickoff_at
+  raise "e2e seed: #{fixture.slug} first kicks off #{first}, not in the future" unless first&.future?
+end
+
 # ── Wallet overrides ─────────────────────────────────────────────────
 #
 #   1. Default (manual dev work): the human (`alex`) keeps the canonical admin wallet
