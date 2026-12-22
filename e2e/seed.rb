@@ -18,16 +18,12 @@
 #      stay stable across reseeds.
 #   4. Build the e2e fixture contests (world-cup-2026, nfl-weeks-15-17).
 #      The standard contest keeps its legacy slug but points at NFL Week 17,
-#      which stays pickable through early January 2027. skip_onchain_callback so
+#      kept pickable by Step 1b's date shift. skip_onchain_callback so
 #      the fixtures stay off-chain (real on-chain entry coverage is in
 #      e2e/devnet-smoke.spec.js, which sets up its own fresh PDAs).
 #
-# Before this change e2e/seed.rb was destructive — it deleted Slate +
-# SlateMatchup + Game + Team and rebuilt them with synthetic
-# alphabetical-rank scoring. That clobbered any canonical slates the
-# operator had built via `bin/rails db:seed`, leaving /contests/test1
-# rendering placeholder scores. Now the canonical scoring survives every
-# reseed and Playwright fixtures live alongside it.
+# Before then this seed rebuilt Slate, SlateMatchup, Game and Team with synthetic
+# scoring, which clobbered the canonical slates; now Playwright fixtures sit beside them.
 
 # UNBUFFERED, so a crash names its phase. Under Playwright's webServer and in CI
 # stdout is a pipe, so Ruby buffers it and prints the whole seed log at exit. When
@@ -44,6 +40,10 @@ puts "Seeding test database for Playwright (additive overlay)..."
 # which reversed the 2026-06-02 flip) but we
 # wipe + redo them below for deterministic IDs.
 load Rails.root.join("db/seeds.rb")
+
+# ── Step 1b: Weeks 15-17 ride ahead of the clock (see the file below) ──
+require_relative "seed_fixture_clock"
+E2eFixtureClock.shift_nfl_weeks_ahead!.then { |s| puts "Shifted Weeks 15-17 #{s.in_weeks.to_i} week(s)" }
 
 # ── Step 2: wipe test-volatile rows (preserve canonical data) ────────
 # Each table below references User and/or contains state that bleeds
@@ -83,8 +83,8 @@ human = users["alex"]
 
 # ── Step 4: build e2e fixture contests ────────────────────────────────
 # Keep the legacy contest slug used throughout the specs, but use the late NFL
-# slate/name so matchup buttons remain selectable for this QA cycle without
-# rewriting canonical World Cup kickoff dates.
+# slate/name, which Step 1b keeps ahead of the clock, so matchup buttons stay
+# selectable without rewriting canonical World Cup kickoff dates.
 slate = Slate.find_by!(name: "NFL 2026 Week 17")
 
 contest = Contest.new(
@@ -262,6 +262,8 @@ if live_board_teams.size == 6
   puts "Seeded live board: 3 preseason games (created, not restamped)"
 end
 
+
+E2eFixtureClock.assert_contests_ahead!
 
 puts "Seeded: #{User.count} users, #{Team.count} teams, #{Slate.count} slates, " \
      "#{Contest.count} contests, #{SlateMatchup.count} matchups, " \
