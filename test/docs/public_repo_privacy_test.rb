@@ -2,8 +2,8 @@ require "test_helper"
 
 # turf-monster is a PUBLIC repo. Its dated security audits, the coverage audit that
 # mapped untested money paths, and the card-processor underwriting answers sat in
-# docs/ until 2026-12-21; they now live in the private agent tree
-# (/Users/alex/projects/.agents/epics/audits/2026-06-legacy/turf-monster/). This
+# docs/ until 2026-12-21; they now live in the private agent tree beside the
+# checkouts (.agents/epics/audits/2026-06-legacy/turf-monster/). This
 # guard keeps them out. The hub's twin landed with task privacy-purge-history.
 class PublicRepoPrivacyTest < ActiveSupport::TestCase
   FORBIDDEN_PATHS = %w[
@@ -18,7 +18,7 @@ class PublicRepoPrivacyTest < ActiveSupport::TestCase
 
   test "[unit] private records never sit in the public turf-monster tree" do
     present = FORBIDDEN_PATHS.select { |rel| Rails.root.join(rel).exist? }
-    assert_empty present, "move these to /Users/alex/projects/.agents/epics/ (private): #{present.join(', ')}"
+    assert_empty present, "move these to the private .agents/epics/ tree: #{present.join(', ')}"
   end
 
   test "[unit] no tracked file is a security audit or underwriting record" do
