@@ -48,7 +48,8 @@
 # The final count assertion is the load-bearing one. Without it, a refactor that
 # renamed the action or moved the workflows would make this test pass by
 # examining nothing at all, which is the failure mode catalogued in
-# docs/agents/audits/release-gate-and-devops-process-review-2026-07-12.md.
+# the hub audit release-gate-and-devops-process-review-2026-07-12.md (now in
+# private records).
 
 require "minitest/autorun"
 require "yaml"

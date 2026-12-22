@@ -3,7 +3,7 @@
 Last reviewed: 2026-06-14.
 
 This is the current Turf Monster test-coverage orientation. Older audit docs
-such as `TESTS_TO_ADD.md` and `TEST_COVERAGE_AUDIT_2026_05_24.md` are historical
+such as `TESTS_TO_ADD.md` and the 2026-05-24 coverage audit (now private) are historical
 snapshots; do not use their "zero tests" claims as current truth without
 checking `test/`.
 
