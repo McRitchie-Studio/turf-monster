@@ -5,7 +5,7 @@
 > ecosystem audits for active procedure.
 
 **Date:** 2026-05-23
-**Companion to:** the 2026-05-23 security audit (kept in private records)
+**Companion to:** the 2026-05-23 security audit and the 2026-05-24 coverage audit (both kept in private records)
 **Scope:** models, controllers, DB/queries, jobs + ActionCable
 **Stage 3 (test coverage) is queued next.**
 

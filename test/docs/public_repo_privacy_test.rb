@@ -1,14 +1,15 @@
 require "test_helper"
 
-# turf-monster is a PUBLIC repo. Its dated security audits and the card-processor
-# underwriting answers sat in docs/ until 2026-12-21; they now live in the private
-# agent tree (/Users/alex/projects/.agents/epics/audits/2026-06-legacy/turf-monster/).
-# This guard keeps them out. The hub carries the same guard
-# (mcritchie-studio test/docs/public_repo_privacy_test.rb).
+# turf-monster is a PUBLIC repo. Its dated security audits, the coverage audit that
+# mapped untested money paths, and the card-processor underwriting answers sat in
+# docs/ until 2026-12-21; they now live in the private agent tree
+# (/Users/alex/projects/.agents/epics/audits/2026-06-legacy/turf-monster/). This
+# guard keeps them out. The hub's twin landed with task privacy-purge-history.
 class PublicRepoPrivacyTest < ActiveSupport::TestCase
   FORBIDDEN_PATHS = %w[
     docs/SECURITY_AUDIT_2026_05_23.md
     docs/SECURITY_AUDIT_2026_05_31.md
+    docs/TEST_COVERAGE_AUDIT_2026_05_24.md
     docs/underwriting
   ].freeze
 
