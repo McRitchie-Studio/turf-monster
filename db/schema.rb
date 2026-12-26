@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_11_10_062539) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_26_203916) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
 
@@ -1017,7 +1017,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_10_062539) do
     t.index ["kind"], name: "index_studio_links_on_kind"
     t.index ["linkable_type", "linkable_id", "kind"], name: "idx_studio_links_owner_kind"
     t.index ["token"], name: "index_studio_links_on_token", unique: true
-    t.check_constraint "kind::text = ANY (ARRAY['magic_link'::character varying::text, 'referral'::character varying::text])", name: "studio_links_kind_known"
+    t.check_constraint "kind::text = ANY (ARRAY['magic_link'::character varying::text, 'referral'::character varying::text, 'local_review'::character varying::text])", name: "studio_links_kind_known"
   end
 
   create_table "studio_site_identities", force: :cascade do |t|
