@@ -13,6 +13,8 @@ require "minitest/mock"
 # The navbar's brand is the engine's h1 unless the page carries its own (layouts/_navbar,
 # brand_heading), so the one-h1 rule here is main's: the page's own outline has exactly one h1, the header's.
 class PageHeadersTest < ActionDispatch::IntegrationTest
+  include ActionsHtmlHook
+
   ROW = ".page-header".freeze
   KINDS = %w[page-header-menu page-header-action page-header-tools].freeze
   ADMIN = "Admin".freeze
@@ -89,15 +91,12 @@ class PageHeadersTest < ActionDispatch::IntegrationTest
     }
   end
 
-  # Gets the page with the engine's actions_html deprecation hook armed, and no RPC.
+  # Gets the page with the engine's actions_html deprecation hook armed (while the engine
+  # still has it; test/support/actions_html_hook.rb), and no RPC.
   def get_header(path)
     sites = []
     Solana::Vault.stub :new, FakeVault.new(seasons: [ { season_id: 1, name: "Season 1" } ]) do
-      Studio::PageHeader.stub(:warning_enabled?, true) do
-        Studio::PageHeader.stub(:deprecate_actions_html, ->(site: nil, **) { sites << site }) do
-          get path
-        end
-      end
+      sites = capture_actions_html_sites { get path }
     end
     assert_response :success, path
     assert_empty sites, "#{path} passes actions_html to studio/page_header"
