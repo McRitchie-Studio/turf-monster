@@ -20,7 +20,7 @@ test.beforeEach(async ({ request }) => await reseed(request));
 const CONTEST = "/contests/world-cup-2026";
 const SLOTS = "#entry-sidebar div.overflow-y-auto > div";
 
-async function pickSix(page) {
+async function pickSix(page, count = 6) {
   await page.goto(CONTEST);
   await page.waitForLoadState("networkidle");
 
@@ -37,7 +37,7 @@ async function pickSix(page) {
   const cards = page.locator(
     '[x-data*="selectionBoard"] button[role="checkbox"]:not([disabled])'
   );
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < count; i++) {
     const blurOverlay = page.locator("div.fixed.inset-0.z-20.cursor-pointer");
     if (await blurOverlay.isVisible({ timeout: 300 }).catch(() => false)) {
       await blurOverlay.click();
@@ -325,4 +325,71 @@ test.describe("with motion on", () => {
     await expect(page.locator(SLOTS)).toHaveCount(6);
     await expect(page.locator(`${SLOTS} >> text=Pick 1`)).toHaveCount(0);
   });
+});
+
+// THE LAST PICK'S SAVE IS STILL OPEN WHEN THE PLAYER LEAVES (task board-hold-spec-finds-cause).
+//
+// A pick shows at once and its POST /toggle_selection follows. The contest page is
+// left by a full load, and a full load rejects every fetch that is still open. The
+// board took the rejection for a refusal: it rolled the pick back and the
+// selectionOrder watch stored the cart without it, a moment before the page went.
+// Back read that stored cart and showed 5 / 6.
+//
+// Every other test here leaves after the save has answered only because the local
+// server answers in milliseconds. CI's did not, once (run 52471251336, in
+// e2e/board_hold_enters_once.spec.js). So this test holds the sixth save open at
+// the route until the player has left, then lets it go on to the server.
+//
+// CONTROL (run on 2026-12-29 against this desk): on the build before the fix, this
+// read 5 picks after Back on 10 runs of 10. With the rollback fixed and keepalive
+// taken off the POST, Back read 6 and the SERVER held 5, on 3 runs of 3.
+test("a pick whose save is still open when the player leaves is there after Back, and saved", async ({ page }) => {
+  await loginAdmin(page);
+  await pickSix(page, 5);
+  // Five saves answered: the server and the page hold the same five picks.
+  await page.waitForLoadState("networkidle");
+
+  let release;
+  const left = new Promise((resolve) => (release = resolve));
+  await page.route("**/contests/*/toggle_selection", async (route) => {
+    await left;
+    await route.continue().catch(() => {});
+  });
+
+  // The sixth pick shows at once; its save is held open.
+  const toggle = page.waitForRequest((r) => r.url().endsWith("/toggle_selection"));
+  await page.locator('[x-data*="selectionBoard"] button[role="checkbox"]:not([disabled])').nth(5).click();
+  await toggle;
+  await expect(page.locator("body")).toContainText("6 / 6");
+  const picked = await page.evaluate(() => {
+    const board = Alpine.$data(document.querySelector('[x-data*="selectionBoard"]'));
+    return board.selectionOrder.slice();
+  });
+  expect(picked).toHaveLength(6);
+
+  await page.getByRole("link", { name: "Rules" }).first().click();
+  await page.waitForURL((u) => !u.pathname.startsWith("/contests"));
+  await page.waitForLoadState("load");
+  release();
+  await page.goBack();
+  await page.waitForURL((u) => u.pathname.startsWith("/contests"));
+
+  const shown = () =>
+    page.evaluate(() => {
+      const el = document.querySelector('[x-data*="selectionBoard"]');
+      return el && window.Alpine && el._x_dataStack ? Alpine.$data(el).selectionOrder.slice() : null;
+    });
+  await expect.poll(shown, { message: "Back shows the cart the player left" }).toEqual(picked);
+
+  // A reload is not a back/forward load, so the board reads the SERVER's cart.
+  await expect
+    .poll(
+      async () => {
+        await page.reload();
+        await page.waitForFunction(() => !!window.Alpine && !!(document.querySelector('[x-data*="selectionBoard"]') || {})._x_dataStack);
+        return (await shown()).slice().sort();
+      },
+      { message: "the server holds the same cart", timeout: 15000 }
+    )
+    .toEqual(picked.slice().sort());
 });

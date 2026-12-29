@@ -18,9 +18,18 @@ if (isStrictDocument(document.querySelector('meta[name="signing-csp"]'))) {
   })
   // What Turbo would leave out of a snapshot stays out of the back/forward cache.
   window.addEventListener("pageswap", (event) => leaveWithoutPicture(document, event.viewTransition))
-  window.addEventListener("pagehide", () => dropTemporary(document))
+  // __turfLeaving says the page is going. The contest board reads it one task after a
+  // pick save is rejected: a leave rejects every open fetch, and that is no refusal
+  // (contests/_turf_totals_board, toggleSelection). A page that comes back whole from
+  // the back/forward cache clears it one task late, after a rollback that waited
+  // through the freeze has read it.
+  window.addEventListener("pagehide", () => {
+    window.__turfLeaving = true
+    dropTemporary(document)
+  })
   // A key page came back from the cache with its key dropped: load it again.
   window.addEventListener("pageshow", (event) => {
+    setTimeout(() => { window.__turfLeaving = false }, 0)
     if (event.persisted && document.querySelector("[data-no-leaving-picture]")) window.location.reload()
   })
   document.addEventListener("turbo:before-frame-render", (event) => stripScripts(event.detail.newFrame))
