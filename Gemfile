@@ -253,3 +253,8 @@ gem "jwt-eddsa", "~> 0.9"
 # per user / per endpoint. Configured in config/initializers/rack_attack.rb.
 # Disabled in test env (so tests don't hit throttles by accident).
 gem "rack-attack"
+
+# YAML. Declared so the lockfile pins a patched psych: rdoc 8 dropped its psych
+# dependency, and without this line the app falls back to Ruby's default psych
+# (5.1.2 on 3.3), which bundler-audit cannot see. 5.5.4 is the security floor.
+gem "psych", ">= 5.5.4"
