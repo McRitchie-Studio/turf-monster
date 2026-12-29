@@ -1,0 +1,247 @@
+source "https://rubygems.org"
+
+ruby "3.3.11"
+
+# Bundle edge Rails instead: gem "rails", github: "rails/rails", branch: "main"
+gem "rails", "~> 8.1.0"
+# The original asset pipeline for Rails [https://github.com/rails/sprockets-rails]
+gem "sprockets-rails"
+# Use postgresql as the database for Active Record
+gem "pg", "~> 1.1"
+# Use the Puma web server [https://github.com/puma/puma]
+gem "puma", ">= 5.0"
+# Use JavaScript with ESM import maps [https://github.com/rails/importmap-rails]
+gem "importmap-rails"
+# Hotwire's SPA-like page accelerator [https://turbo.hotwired.dev]
+gem "turbo-rails"
+# Build JSON APIs with ease [https://github.com/rails/jbuilder]
+gem "jbuilder"
+# Redis adapter for Action Cable — powers contest chat real-time delivery.
+gem "redis", ">= 4.0.1"
+
+# Use Kredis to get higher-level data types in Redis [https://github.com/rails/kredis]
+# gem "kredis"
+
+# Use Active Model has_secure_password [https://guides.rubyonrails.org/active_model_basics.html#securepassword]
+gem "bcrypt", "~> 3.1.7"
+
+# Google OAuth
+gem "omniauth"
+gem "omniauth-google-oauth2"
+gem "omniauth-rails_csrf_protection", "~> 1.0"
+
+# Windows does not include zoneinfo files, so bundle the tzinfo-data gem
+gem "tzinfo-data", platforms: %i[ mswin mswin64 mingw x64_mingw jruby ]
+
+# Reduces boot times through caching; required in config/boot.rb
+gem "bootsnap", require: false
+
+# Use Active Storage variants [https://guides.rubyonrails.org/active_storage_overview.html#transforming-images]
+gem "image_processing", "~> 1.2"
+# Declared DIRECTLY rather than left to image_processing to supply it. Active
+# Storage hardens libvips against untrusted content by calling
+# Vips.block_untrusted(true), but only when `require "ruby-vips"` succeeds
+# (activestorage/lib/active_storage/vips.rb). If the gem ever leaves the bundle
+# that require fails, VIPS_AVAILABLE flips to false, and the hardening silently
+# never runs — the app still boots and still handles images through mini_magick,
+# so nothing reports the loss. image_processing 1.14 happens to pull ruby-vips
+# in; 2.0 declares no such dependency, so bumping it alone would delete the gem.
+# 2.2.1 is the floor that has block_untrusted.
+#
+# `require: false` is LOAD-BEARING, not tidiness. ruby-vips binds the libvips C
+# library at REQUIRE time, so letting Bundler.require it would abort boot with
+# LoadError on any machine that lacks libvips — every developer Mac. Active
+# Storage does its own require inside a rescue, which is the only require this
+# gem needs. Guarded by test/lib/vips_dependency_test.rb.
+gem "ruby-vips", ">= 2.2.1", "< 3", require: false
+gem "aws-sdk-s3", require: false
+
+group :development, :test do
+  # See https://guides.rubyonrails.org/debugging_rails_applications.html#debugging-with-the-debug-gem
+  gem "debug", platforms: %i[ mri mswin mswin64 mingw x64_mingw ], require: "debug/prelude"
+
+  # Static analysis for security vulnerabilities [https://brakemanscanner.org/]
+  gem "brakeman", require: false
+
+  # Omakase Ruby styling [https://github.com/rails/rubocop-rails-omakase/]
+  gem "rubocop-rails-omakase", require: false
+
+  # Pretty-print Stripe payloads + on-chain responses in tagged dev logs.
+  gem "amazing_print"
+end
+
+group :development do
+  # Use console on exceptions pages [https://github.com/rails/web-console]
+  gem "web-console"
+end
+
+group :test do
+  # Pin minitest to the 5.x line. minitest 6.0 extracted `minitest/mock`
+  # (Minitest::Mock + Object#stub) into a separate gem; the suite relies on
+  # `.stub` extensively. Rails 8.1 only requires minitest >= 5.15, so we stay
+  # on the well-understood 5.x series and keep this upgrade scoped to Rails.
+  gem "minitest", "~> 5.25"
+
+  # Use system testing [https://guides.rubyonrails.org/testing.html#system-testing]
+  gem "capybara"
+  gem "selenium-webdriver"
+  # I1 (Stage 3 audit): code coverage. Opt-in via COVERAGE=1 — see test_helper.rb.
+  gem "simplecov", require: false
+end
+gem "dotenv-rails", groups: [:development, :test]
+gem "tailwindcss-rails", "~> 4.5"
+# Sidekiq + scheduled jobs (Reconciler cron, ATA ensure jobs, deposit jobs)
+gem "sidekiq-cron", "~> 1.12"
+
+# Sentry — production error monitoring. ErrorLog.capture! fans out to Sentry
+# when SENTRY_DSN env var is set. No-op if absent.
+gem "sentry-ruby"
+gem "sentry-rails"
+
+# Shared Rails engine: auth, theme, error logs, SSO, and the unified
+# Studio::Link store (short tokens for magic links + referral invites).
+# 0.11.0 widens the Rails bound to allow 8.1; it also ships the opt-in
+# Studio::Enumeral table (0.9.0) and the Studio::Redis / Studio::Cable
+# websocket primitives (0.10.0), neither of which turf adopts yet.
+gem "studio-engine", path: "/Users/alex/projects/studio-engine/.worktrees/engine-modal-host-to-stimulus"
+
+# Solana primitives (Client, Keypair, Borsh, Transaction, AuthVerifier) AND,
+# since 0.5.3, the web3 view surface this app RENDERS rather than carries.
+#
+# 0.5.3 is the real floor, and the pin SAYS so — a three-segment ~> is used
+# deliberately here. THIS FLOOR IS NOT INVISIBLE TO THE RESOLVER, unlike every
+# studio-engine bump below: the old "~> 0.5" already ADMITTED 0.5.3, but
+# Gemfile.lock resolved 0.5.1, and a floor that only the Gemfile believes in is
+# not a floor at all. Measured in this app on 2026-09-01, before the lock moved:
+# with "~> 0.5" satisfied by 0.5.1, all four partials below resolved MISSING
+# through a real ActionView LookupContext while the engine's copies still
+# resolved FOUND — so every render site would have come up EMPTY with no error
+# raised anywhere. That silent-empty-modal failure is the whole reason the pin
+# is three segments and the lock is part of this change.
+#
+# WHAT 0.5.3 FIRST SHIPS (derived by unpacking the published .gem, not read off
+# a changelog): solana_studio/modals/_wallet_connect, solana_studio/modals/
+# _web3_step_up, solana_studio/_phantom_deeplink and solana_studio/
+# _deeplink_assets. 0.5.2 ships THREE files under app/ (network_guard.js,
+# auth/_wallet_credential, modals/_network_mismatch) and 0.5.0-0.5.1 ship two;
+# 0.5.3 ships seven. This app renders the first three of the four (see below for
+# why _deeplink_assets is deliberately NOT rendered), so below 0.5.3 the
+# Connect-Wallet picker, the web3 step-up card and the whole mobile Phantom
+# sign-in leg all resolve to nothing.
+#
+# solana-studio is a Rails::Engine, so its app/views joins the lookup path
+# automatically — there is nothing to wire up, which is also why the failure is
+# silent rather than loud.
+#
+# THE _deeplink_assets EXCEPTION, unchanged by this move: it APPENDS its
+# tweetnacl tag asynchronously, and this app's callback reads window.nacl at
+# PARSE time with no retry. This app therefore keeps its own BLOCKING SRI-pinned
+# tag and does not render the gem loader. phantom_deeplink_adoption_test bans
+# BOTH the old engine path and the gem path for it — the engine's copy went away
+# in 0.66.2, so that half is now a re-add guard rather than a live alternative. Adopt it only together with a
+# callback that waits.
+#
+# THIS DOES NOT LOWER THE studio-engine FLOOR, and the reasoning is easy to get
+# backwards: the gem's _phantom_deeplink reads `Studio.wallet_sign_in_statement`
+# — a studio-engine accessor — exactly once and unparameterized, and studio-
+# engine's solana_sessions/phantom_callback rebuilds the signed message from
+# that same helper. They are a MATCHED SIGNING PAIR, so the gem partial depends
+# on studio-engine >= 0.64 at RENDER time. See the studio-engine pin above.
+#
+# 0.4.7 adds Solana::Transaction.cosign_wire + Client#simulate_transaction for the
+# Phantom-first signing-order flow (published to RubyGems).
+#
+# THE ORDER OF THIS LINE AND THE studio-engine LINE ABOVE IS LOAD-BEARING.
+# Rails engines PREPEND their app/views in railtie load order, which follows
+# Bundler.require — so the engine on the LATER Gemfile line resolves FIRST.
+# solana-studio leads studio-engine here for that reason and no other, and
+# swapping the two lines silently reverses it: measured on 2026-09-01, the
+# swap exchanged their positions and nothing raised. Do not reorder these two
+# for tidiness. test/lib/view_path_order_contract_test.rb asserts the
+# resulting order, so a reorder fails there instead of changing which gem a
+# partial renders from.
+# THE FLOOR IS 0.12.0, AND THE PIN STATES IT — in ONE requirement, unlike the
+# studio-engine line above, because this floor is a MINOR rather than a PATCH and
+# a two-segment `~>` can say it exactly: `~> 0.12` means `>= 0.12, < 1.0`.
+#
+# WHAT SETS IT. Since /tasks/turf-adopts-cosign-primitives every Phantom-first
+# money path in Solana::Vault — the entry, the contest create and the cash-out —
+# builds through `Solana::Cosign::Builder`, judges through `Cosign::Expectation`
+# and completes through `Cosign::Completer`, and the three hand-written
+# `assert_*_cosign_safe!` guards those replaced are DELETED, so there is no local
+# fallback. `Solana::Cosign` first ships in 0.12.0, and below it `Solana::Vault`
+# raises NameError on the first prepared entry — a total loss of the money path,
+# not a degraded one.
+#
+# RAISING IT WAS A TASK OF ITS OWN, AND IT IS NOW DONE.
+# /tasks/turf-adopts-cosign-primitives deliberately left this pin at
+# `~> 0.9, >= 0.9.2`: crossing 0.9.3 fires the §7 tripwire in
+# test/docs/workflow_citation_docs_test.rb, which said that once this floor
+# reached the release where the gem itself journals `redirectLink`, the turf-side
+# `walletOps.resume` wrapper in app/views/shared/_contest_entry_intent.html.erb
+# was dead weight and had to be retired with §7 of
+# docs/WALLET_TRANSPORT_ARCHITECTURE.md rewritten to match. Bundling a mobile
+# Phantom REDIRECT change into a money-path refactor is how the incidents those
+# comments describe happened, so it was filed separately.
+# /tasks/retire-wallet-resume-wrapper did it on 2026-09-20: the wrapper is gone,
+# §7 is rewritten, and that test's comparison now guards the retirement instead of
+# predicting it. PROVED BY MUTATION, not by a green run — with the wrapper deleted
+# e2e/stub_wallet_round_trip.spec.js stays green, and with `beginConnect`'s
+# journalled redirectLink stripped from the served asset it goes RED. A green run
+# with the wrapper still installed was measured too, and it is green either way:
+# that is why a green run could never have settled this.
+#
+# THIS PIN DOES NOT SUPERSEDE THE CAPABILITY TEST. Do not delete
+# test/lib/engine_pin_contract_test.rb's Cosign test as redundant now that the
+# number is stated here. It asks the RESOLVED gem whether it carries
+# Cosign::Builder / ::Expectation / ::Completer, the PreflightRejected and
+# BroadcastFailed seam — including that BroadcastFailed is NOT under
+# PreflightRejected, so a preflight rescue cannot swallow a broadcast failure —
+# and the Lighthouse 2..17 allowlist. No version comparison can state any of
+# that: a yanked-and-rebuilt 0.12.0, a `path:` override, or a future 0.13 that
+# renames `Completer` all satisfy this pin and fail that test. It is also the half
+# that runs in the lanes that SHIP — CI and deploy install from Gemfile.lock, so
+# this pin is invisible to them, and its own exposure is a future
+# `bundle update` or a lock rebuilt from this file alone.
+#
+# PRIOR FLOORS, SUBSUMED RATHER THAN DELETED. `~> 0.12` admits none of the windows
+# the earlier notes guarded, so they are recorded here instead of restated as live
+# requirements — each was DERIVED by unpacking the published gems, not read off a
+# changelog. 0.8.0 first ships the redirect transport: below it
+# `SolanaStudio.walletOps` is undefined and the first hold-to-confirm throws.
+# 0.9.0 adds mobileHandoffs + openInWallet to solana_studio/modals/_wallet_connect;
+# below it Solflare and Backpack fall back to their DESKTOP EXTENSION download
+# rows on a phone, and nothing raises, logs or fails. 0.9.2 adds the inline
+# transaction codec (deserializeTransaction / serializeTransaction) and the `run`
+# option `expectedAccount`: without the codec every desktop entry throws
+# `t.serialize is not a function` inside the extension AFTER the user has held to
+# confirm, and without `expectedAccount` the wrong-wallet guard disappears
+# silently. 0.9.3 journals `redirectLink` in `beginConnect` and makes both URL
+# builders refuse a request without one. SOLANA_STUDIO_MINIMUM in
+# test/lib/engine_pin_contract_test.rb stays at 0.9.2 on purpose: that is a RENDER
+# floor about which partials resolve, a different question from this one.
+gem "solana-studio", "~> 0.12"
+
+# IP geolocation for state-level geo-blocking
+gem "geocoder"
+
+# Random username generation for new wallet-only users (via Studio::UsernameGenerator)
+gem "faker"
+
+# Background jobs
+gem "sidekiq"
+
+# Payment processing
+gem "stripe"
+
+# EdDSA (Ed25519) signing for JWTs — required by Cdp::Auth for Coinbase CDP
+# Onramp/Offramp REST auth. jwt 3.x extracted EdDSA support into this gem;
+# vanilla jwt raises JWT::EncodeError ("Unsupported signing method") without it.
+# Pinned: third-party gem (anakinj) sitting on the CDP secret-key signing path.
+# See docs/CDP_RAMP_INTEGRATION.md §1.
+gem "jwt-eddsa", "~> 0.9"
+
+# Request throttling (OPSEC-019). Rack middleware that rate-limits per IP /
+# per user / per endpoint. Configured in config/initializers/rack_attack.rb.
+# Disabled in test env (so tests don't hit throttles by accident).
+gem "rack-attack"
