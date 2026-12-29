@@ -181,7 +181,7 @@ class BoardToggleOrderJsTest < ActiveSupport::TestCase
       rejects.pop()();
       await tick(); // the rejection is handled first, as the browser orders it
       var atOnce = Object.keys(board.selections);
-      fire('window:pagehide');
+      window.__turfLeaving = true; // app/javascript/signing_document.js sets it on pagehide
       advance(0); // a page frozen whole runs the waiting task when it comes back
       await tick();
       return { atOnce: atOnce, shown: Object.keys(board.selections), order: board.selectionOrder, errors: errors };
@@ -203,9 +203,8 @@ class BoardToggleOrderJsTest < ActiveSupport::TestCase
       await tick();
       advance(0);
       var first = Object.keys(board.selections);
-      fire('window:pagehide');
-      fire('window:pageshow'); // the page came back whole (back/forward cache)
-      advance(0);
+      window.__turfLeaving = true;
+      window.__turfLeaving = false; // the page came back whole (back/forward cache): signing_document.js clears it
       board.toggleSelection('22');
       await tick();
       rejects.pop()();
