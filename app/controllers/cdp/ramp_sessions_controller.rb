@@ -8,7 +8,8 @@ module Cdp
   # See docs/CDP_RAMP_INTEGRATION.md §8. Security posture (Coinbase explicitly
   # holds the developer liable for a misused session-token mint endpoint):
   #   - Cdp::BaseController auth (hard JSON 401 for every unauthenticated
-  #     format; no HTML redirect into a final 200 app shell)
+  #     format; no HTML redirect into a final 200 app shell), and a 403 for
+  #     an admin acting as another user (OPSEC-046)
   #   - geo gates: the state blocklist (require_geo_allowed) + the Cdp::Catalog
   #     country/subdivision availability check (fails closed)
   #   - per-user rack-attack throttle "cdp_sessions/user" (config/initializers/
@@ -113,8 +114,8 @@ module Cdp
       if wallet_context.web3? && user.web3_solana_address.present?
         [user.web3_solana_address, :web3]
       elsif direction == :onramp && user.web2_solana_address.blank?
-        # A web3-only account on a session that cannot sign with it (an admin
-        # impersonating, say). There is no managed wallet to fall back to, so
+        # A web3-only account on a session that cannot sign with it (signed in
+        # by email, say). There is no managed wallet to fall back to, so
         # credit the only address the account has rather than refusing — the
         # onramp is a DEPOSIT, and a deposit to the user's own wallet is never
         # unsafe, merely less useful than it could be.

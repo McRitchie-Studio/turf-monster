@@ -1121,6 +1121,8 @@ from the confirmation page. Wallet export also uses a signed emailed token and
 requires a managed, non-self-custodied account with a verified email.
 
 Identity mutations are blocked while an admin is impersonating another user.
+So are the wallet withdraw, the key export and every Coinbase ramp endpoint
+(`/cdp/*`), which answer `403`.
 
 ## On-Chain Usernames
 

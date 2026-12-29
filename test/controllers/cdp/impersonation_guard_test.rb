@@ -139,6 +139,21 @@ class Cdp::ImpersonationGuardTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "[integration] control: the player's own session passes the guard on the return pages and the status poll" do
+    with_cdp_ramp do
+      log_in_as(@player)
+
+      get cdp_ramp_status_path(@ramp.partner_user_ref)
+      assert_response :success
+      assert_equal @ramp.partner_user_ref, response.parsed_body["partner_user_ref"]
+
+      [ cdp_onramp_return_path, cdp_offramp_return_path ].each do |path|
+        get path
+        assert_not_equal 403, response.status, path
+      end
+    end
+  end
+
   test "[integration] the kill switch and the sign-in check still answer first" do
     with_cdp_ramp(nil) do
       impersonate!
