@@ -13,6 +13,11 @@ module Cdp
     prepend_before_action :enforce_cdp_origin_policy
     prepend_before_action :require_cdp_ramp_enabled
     before_action :require_cdp_authentication, unless: :cdp_preflight?
+    # OPSEC-046: an admin acting as another user moves none of that user's money.
+    # Every ramp endpoint refuses, the reads included: the return pages and the
+    # status poll also write the ramp row. Same rule as the wallet withdraw and
+    # the key export (WalletsController, AccountsController).
+    before_action :refuse_cdp_while_impersonating, unless: :cdp_preflight?
 
     def preflight
       head :no_content
@@ -32,6 +37,14 @@ module Cdp
       return if logged_in?
 
       render json: { error: "unauthenticated" }, status: :unauthorized
+    end
+
+    # API endpoints, so the refusal is a 403 for every requested format, as the
+    # authentication refusal above is a 401.
+    def refuse_cdp_while_impersonating
+      return unless impersonating?
+
+      render json: { error: "Coinbase transfers are disabled while acting as another user." }, status: :forbidden
     end
 
     # Strict, explicit CORS for the CDP API surface. Same-origin browser calls
