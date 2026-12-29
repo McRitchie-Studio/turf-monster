@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_26_203916) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_29_012831) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
 
@@ -905,8 +905,10 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_26_203916) do
     t.string "to"
     t.datetime "updated_at", null: false
     t.bigint "user_id"
+    t.string "provider_message_id"
     t.index ["created_at"], name: "index_studio_email_deliveries_on_created_at"
     t.index ["email_key"], name: "index_studio_email_deliveries_on_email_key"
+    t.index ["provider_message_id"], name: "index_studio_email_deliveries_on_provider_message_id"
     t.index ["sent"], name: "index_studio_email_deliveries_on_sent"
     t.index ["user_id"], name: "index_studio_email_deliveries_on_user_id"
   end
