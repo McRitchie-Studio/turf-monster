@@ -28,8 +28,9 @@ test.beforeEach(async ({ request }) => await reseed(request));
 const json = (status, body) => ({ status, contentType: "application/json", body: JSON.stringify(body) });
 
 // Count the listeners LIVE on window and document, by event type. Installed
-// before any page script, and Turbo visits never reload the document, so the
-// census spans the whole tab lifetime the bug needs.
+// before any page script, in every document the tab loads. The contest page is
+// a signing page (SigningCsp), so it is left and re-entered by a full load, and
+// each document starts its own census.
 async function censusListeners(page) {
   await page.addInitScript(() => {
     const live = new Map(); // "target:type" -> Set of callbacks
@@ -139,8 +140,12 @@ async function holdTheButton(page) {
   await page.mouse.up();
 }
 
-// A real Turbo visit and a real restoration visit. page.goto() is a full load
-// that builds a new window, which would pass against the broken build.
+// A real link click away and a real Back. The contest page is a signing page
+// (SigningCsp): the click leaves it by a full load, and Back is a back/forward
+// load whose cart rides sessionStorage. The sixth pick's save may still be open
+// at the click. The board keeps that pick (task board-hold-spec-finds-cause;
+// e2e/cart_survives_turbo_restore.spec.js holds the save open on purpose), so
+// this journey does not wait for the save: waiting would hide the cause.
 async function leaveAndComeBack(page) {
   await page.getByRole("link", { name: "Rules" }).first().click();
   await page.waitForURL((u) => !u.pathname.startsWith("/contests"));

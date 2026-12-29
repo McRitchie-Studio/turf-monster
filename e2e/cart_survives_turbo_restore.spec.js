@@ -330,18 +330,19 @@ test.describe("with motion on", () => {
 // THE LAST PICK'S SAVE IS STILL OPEN WHEN THE PLAYER LEAVES (task board-hold-spec-finds-cause).
 //
 // A pick shows at once and its POST /toggle_selection follows. The contest page is
-// left by a full load, and a full load cancels an ordinary fetch that is still
-// open. The board took the cancel for a refusal: it rolled the pick back and the
+// left by a full load, and a full load rejects every fetch that is still open. The
+// board took the rejection for a refusal: it rolled the pick back and the
 // selectionOrder watch stored the cart without it, a moment before the page went.
-// Back read that stored cart and showed 5 / 6. The server never held the pick.
+// Back read that stored cart and showed 5 / 6.
 //
 // Every other test here leaves after the save has answered only because the local
 // server answers in milliseconds. CI's did not, once (run 52471251336, in
 // e2e/board_hold_enters_once.spec.js). So this test holds the sixth save open at
 // the route until the player has left, then lets it go on to the server.
 //
-// CONTROL (run on 2026-12-29 against this desk): without keepalive on the pick's
-// POST, this read 5 picks after Back on 10 runs of 10.
+// CONTROL (run on 2026-12-29 against this desk): on the build before the fix, this
+// read 5 picks after Back on 10 runs of 10. With the rollback fixed and keepalive
+// taken off the POST, Back read 6 and the SERVER held 5, on 3 runs of 3.
 test("a pick whose save is still open when the player leaves is there after Back, and saved", async ({ page }) => {
   await loginAdmin(page);
   await pickSix(page, 5);
