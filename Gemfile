@@ -37,11 +37,6 @@ gem "tzinfo-data", platforms: %i[ mswin mswin64 mingw x64_mingw jruby ]
 # Reduces boot times through caching; required in config/boot.rb
 gem "bootsnap", require: false
 
-# YAML. Declared so the lockfile pins a patched psych: rdoc 8 dropped its psych
-# dependency, and without this line the app falls back to Ruby's default psych
-# (5.1.2 on 3.3), which bundler-audit cannot see. 5.5.4 is the security floor.
-gem "psych", ">= 5.5.4"
-
 # Use Active Storage variants [https://guides.rubyonrails.org/active_storage_overview.html#transforming-images]
 # 2.0.3 is the security floor. image_processing 2 supplies NEITHER processor gem, so
 # both are declared here. mini_magick is the one this app renders with
@@ -258,3 +253,8 @@ gem "jwt-eddsa", "~> 0.9"
 # per user / per endpoint. Configured in config/initializers/rack_attack.rb.
 # Disabled in test env (so tests don't hit throttles by accident).
 gem "rack-attack"
+
+# YAML. Declared so the lockfile pins a patched psych: rdoc 8 dropped its psych
+# dependency, and without this line the app falls back to Ruby's default psych
+# (5.1.2 on 3.3), which bundler-audit cannot see. 5.5.4 is the security floor.
+gem "psych", ">= 5.5.4"
