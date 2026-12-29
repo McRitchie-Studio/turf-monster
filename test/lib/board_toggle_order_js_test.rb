@@ -141,4 +141,82 @@ class BoardToggleOrderJsTest < ActiveSupport::TestCase
     assert_equal 0, out["early"], "/enter went out while pick saves were still queued"
     assert_equal [%w[22 33 44 55 66 77]], out["enters"], "/enter met a cart the player did not see"
   end
+
+  # A full-load leave rejects every fetch that is still open, and the rejection
+  # lands before the page's own pagehide listener runs. The board took it for a
+  # refusal: it rolled the pick back, and the cart stored for Back lost it (CI run
+  # 52471251336: Back showed 5 / 6). Two parts close it (task
+  # board-hold-spec-finds-cause): the save is keepalive, so it reaches the server,
+  # and the rollback waits one task, which a page that left never runs. The
+  # browser journey is e2e/cart_survives_turbo_restore.spec.js.
+  REJECTING_SERVER = <<~JS.freeze
+    var sent = [], rejects = [], errors = [];
+    window.authedFetch = function (url, options) {
+      sent.push({ url: url, keepalive: options.keepalive });
+      return new Promise(function (resolve, reject) { rejects.push(function () { reject(new TypeError('Failed to fetch')); }); });
+    };
+    var board = newBoard();
+    board.showError = function (message) { errors.push(message); };
+  JS
+
+  test "a pick's save is sent keepalive, so a page leave cannot stop it reaching the server" do
+    out = run_board_js(board_script, <<~JS)
+      #{REJECTING_SERVER}
+      board.toggleSelection('11');
+      await tick();
+      return { sent: sent };
+    JS
+
+    assert_nil out["error"], out.inspect
+    assert_equal 1, out["sent"].size, out.inspect
+    assert_match %r{/toggle_selection\z}, out["sent"][0]["url"]
+    assert_equal true, out["sent"][0]["keepalive"], "a page leave can cancel the pick's POST"
+  end
+
+  test "a save the page leave rejects keeps its pick and says nothing" do
+    out = run_board_js(board_script, <<~JS)
+      #{REJECTING_SERVER}
+      board.toggleSelection('11');
+      await tick();
+      rejects.pop()();
+      await tick(); // the rejection is handled first, as the browser orders it
+      var atOnce = Object.keys(board.selections);
+      fire('window:pagehide');
+      advance(0); // a page frozen whole runs the waiting task when it comes back
+      await tick();
+      return { atOnce: atOnce, shown: Object.keys(board.selections), order: board.selectionOrder, errors: errors };
+    JS
+
+    assert_nil out["error"], out.inspect
+    assert_equal %w[11], out["atOnce"], "the rejection rolled the pick back before the page could say it was leaving"
+    assert_equal %w[11], out["shown"], "the leave rolled the pick back"
+    assert_equal %w[11], out["order"]
+    assert_equal [], out["errors"], "the leaving page was told of a network error"
+  end
+
+  test "a save the network fails, with no leave, still rolls back and says so" do
+    out = run_board_js(board_script, <<~JS)
+      #{REJECTING_SERVER}
+      board.toggleSelection('11');
+      await tick();
+      rejects.pop()();
+      await tick();
+      advance(0);
+      var first = Object.keys(board.selections);
+      fire('window:pagehide');
+      fire('window:pageshow'); // the page came back whole (back/forward cache)
+      advance(0);
+      board.toggleSelection('22');
+      await tick();
+      rejects.pop()();
+      await tick();
+      advance(0);
+      return { first: first, shown: Object.keys(board.selections), errors: errors };
+    JS
+
+    assert_nil out["error"], out.inspect
+    assert_equal [], out["first"], "a pick the server never took stayed in the cart"
+    assert_equal [], out["shown"], "a page that came back kept ignoring refusals"
+    assert_equal ["Network error. Selection not saved."] * 2, out["errors"]
+  end
 end

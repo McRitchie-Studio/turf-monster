@@ -175,7 +175,7 @@ window.selectionBoard = function() {
   var cfg = JSON.parse(configEl.textContent);
 
   var matchupData = cfg.matchupData; var guestCartKey = 'turf:cart:' + cfg.contestSlug + ':' + (cfg.userEmail || 'guest'); try { var navType = ((window.performance && performance.getEntriesByType && performance.getEntriesByType('navigation')[0]) || {}).type; var savedCart = (cfg.mode !== 'edit' && (cfg.userEmail ? navType === 'back_forward' : !Object.keys(cfg.cartSelections).length)) ? JSON.parse(sessionStorage.getItem(guestCartKey) || 'null') : null; var keptOrder = (savedCart && savedCart.selections && Array.isArray(savedCart.selectionOrder)) ? savedCart.selectionOrder.filter(function (id) { return savedCart.selections[id] && matchupData[id] && !matchupData[id].locked; }) : []; if (savedCart) { cfg.cartSelections = {}; keptOrder.forEach(function (id) { cfg.cartSelections[id] = savedCart.selections[id]; }); cfg.cartSelectionOrder = keptOrder; } } catch (_) {} // SigningCsp: Back to this page is a full load, never a Turbo restore, and outside the back/forward cache the browser serves the HTML it first rendered. So the cart rides sessionStorage (written on each pick, by the selectionOrder watch below): a guest's always, since it never reaches the server; a player's on a back/forward load only, where it is newer than the cached HTML. On one line so docs/workflows' line citations hold.
-  var toggleChain = Promise.resolve(); var toggleSeq = 0; // toggleSelection(): one toggle_selection POST at a time, and only the last one's answer is adopted. Closure state: a reactive proxy breaks a Promise.
+  var toggleChain = Promise.resolve(); var toggleSeq = 0; if (!window.__turfLeaveWatch) { window.__turfLeaveWatch = true; window.addEventListener('pagehide', function () { window.__turfLeaving = true; }); window.addEventListener('pageshow', function () { setTimeout(function () { window.__turfLeaving = false; }, 0); }); } // __turfLeaving: the page is going, so a pick save the browser rejects is not a refusal (toggleSelection's catch). One watch per window, not through listen(): the board's listeners are torn down as the page goes. A page that comes back whole (back/forward cache) clears it one task late, after any rollback that waited through the freeze.
   return {
     selections: cfg.cartSelections,
     selectionOrder: cfg.cartSelectionOrder,
@@ -881,7 +881,7 @@ window.selectionBoard = function() {
       var latest = function() { return seq === toggleSeq; };
       var post = function() {
         return window.authedFetch('/contests/' + self.contestId + '/toggle_selection', {
-          method: 'POST',
+          method: 'POST', keepalive: true, // the save outlives a page leave and reaches the server; the page's own promise still rejects, which the catch below answers (task board-hold-spec-finds-cause)
           headers: { 'X-CSRF-Token': self.csrfToken, 'Content-Type': 'application/json', 'Accept': 'application/json' },
           body: JSON.stringify({ matchup_id: matchupId })
         });
@@ -905,10 +905,10 @@ window.selectionBoard = function() {
         // guard and 422 at #enter (incident 2026-06-08, Bug 2). selectionCount is a getter over this.selections.
         if (latest()) self.reconcileSelections(result.data.selections);
       })
-      .catch(function() {
+      .catch(function() { setTimeout(function() { if (window.__turfLeaving) return; // A full-load leave rejects every open fetch, and the rejection lands BEFORE this page's pagehide listener runs. Acting on it at once rolled the pick back and stored the cart without it: Back showed 5 / 6 (CI run 52471251336). A task later, a page that left never runs this, and one frozen whole sees the flag. The save is keepalive, so the server holds the pick.
         if (latest()) { self.selections = oldSelections; self.selectionOrder = oldOrder; }
         self.showError('Network error. Selection not saved.');
-      });
+      }, 0); });
     },
 
     // Replace the client selection set with the server's authoritative one,
