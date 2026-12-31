@@ -47,14 +47,19 @@ class TestChainStagingGateTest < ActionDispatch::IntegrationTest
     assert_equal "no staged chain", JSON.parse(response.body)["error"]
   end
 
-  test "each guarded action carries the request guard in its own body" do
-    source = Rails.root.join("app/controllers/test_controller.rb").read
-    guard = "return head :forbidden unless Rails.env.test? || Rails.env.development?"
+  # The guard was a line at the top of each of these four actions. It is now
+  # one before_action over every action in the controller
+  # (test/controllers/test_controller_env_guard_test.rb asks every route).
+  # This holds that the four are still under it, and under no exception.
+  test "each chain-staging action runs under the controller's one request guard" do
+    guard = TestController._process_action_callbacks.find { |callback| callback.filter == :require_test_or_development }
 
+    assert guard, "the request guard is gone"
+    assert_equal :before, guard.kind
+    assert_empty guard.instance_variable_get(:@if) + guard.instance_variable_get(:@unless),
+                 "the guard no longer covers every action"
     %w[stage_reserves stage_operator_chain operator_chain_calls retune_operator_chain].each do |action|
-      body = source[/^  def #{action}\n(.*?)^  end\n/m, 1]
-      assert body, "#{action} not found"
-      assert_equal guard, body.lines.first.strip, "#{action}: the guard is the first statement"
+      assert_includes TestController.action_methods, action
     end
   end
 end

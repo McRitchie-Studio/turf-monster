@@ -133,6 +133,54 @@ class Contests::PendingReconcilerTest < ActiveSupport::TestCase
     assert_equal 1, stats[:deleted]
   end
 
+  # THE RACE THE DELETE USED TO LOSE. A row with a PDA and no signature has no
+  # send to ask the chain about, so the sweep deletes it on "no account". A
+  # finalize stalled past the ten-minute gate stamps its signature and sends
+  # AFTER this sweep read the row and BEFORE it deletes. The delete then ran
+  # on the copy read before the stamp, and a funded contest lost its only row.
+  #
+  # Played here inside the account read, the last moment before the delete:
+  # the row gains a signature exactly as ContestsController#finalize's
+  # write-ahead stamp writes it. The delete re-reads the row under its lock,
+  # finds a send it has not judged, and leaves it.
+  test "a row that gains a signature between the chain read and the delete is NOT deleted" do
+    contest = pending_contest(slug: "strand-raced")
+    stamp = lambda do |_commitment|
+      Contest.where(id: contest.id).update_all(onchain_tx_signature: "StalledFinalizeSig", updated_at: Time.current)
+      nil # the account does not exist yet: the wire has only just left
+    end
+
+    stats = with_pda_encoding do
+      Contests::PendingReconciler.run(older_than: 10.minutes,
+                                      vault: FakeVault.new(account_infos: { "cpda-strand-raced" => stamp }))
+    end
+
+    survivor = Contest.find_by(slug: "strand-raced")
+    assert survivor, "the sweep deleted a row a send had just been stamped on"
+    assert_equal "StalledFinalizeSig", survivor.onchain_tx_signature
+    assert_equal "pending", survivor.status
+    assert_equal 1, stats[:skipped]
+    assert_equal 0, stats[:deleted]
+  end
+
+  # The same race from the other side: the row is promoted by someone else
+  # (the finalize that owns it) between the read and the delete.
+  test "a row promoted between the chain read and the delete is NOT deleted" do
+    contest = pending_contest(slug: "strand-promoted-late")
+    promote = lambda do |_commitment|
+      Contest.where(id: contest.id).update_all(status: "open")
+      nil
+    end
+
+    stats = with_pda_encoding do
+      Contests::PendingReconciler.run(older_than: 10.minutes,
+                                      vault: FakeVault.new(account_infos: { "cpda-strand-promoted-late" => promote }))
+    end
+
+    assert_equal "open", Contest.find_by(slug: "strand-promoted-late")&.status
+    assert_equal 1, stats[:skipped]
+  end
+
   test "the deleted row's slug is free for a fresh create" do
     pending_contest(slug: "strand-reusable")
 

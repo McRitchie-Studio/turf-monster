@@ -1139,11 +1139,14 @@ A crash anywhere in steps 1-5 leaves a `pending` row behind. `Contests::PendingR
 | On-chain read of the derived Contest PDA | Verdict |
 |---|---|
 | Account **present** | **Promote** to `open`. `create_contest` `init`s the Contest PDA, `init`s the prize-pool token account and CPIs the creator's USDC transfer in ONE atomic instruction, so the account existing **is** the funding proof. |
-| Account **absent** | **Delete** the row. No broadcast landed, so no money moved, and the row is only squatting on a uniquely-indexed slug its creator cannot reuse. |
+| Account **absent**, no signature on the row | **Delete** the row. No send was ever stamped, so no money moved, and the row is only squatting on a uniquely-indexed slug its creator cannot reuse. |
+| Account **absent**, signature on the row | **Ask the chain about the signature** (`OnchainSendVerdict`). Failed, or proved never landed (finalized height past the recorded ceiling): delete. Landed with no account: flag. Anything else: leave it for the next sweep. |
 | RPC **fault** | **Leave it.** An unreadable chain is not evidence of absence — folding the error into "absent" would let a rate limit delete a funded contest. |
-| PDA does not match the slug, or the row carries a broadcast signature, or entries/messages/a landing page reference it | **Flag** (`onchain_reconcile_flagged_at` + `ErrorLog`) and never touch it again. A human reads the chain. |
+| PDA does not match the slug, or entries/messages/a landing page reference it | **Flag** (`onchain_reconcile_flagged_at` + `ErrorLog`) and never touch it again. A human reads the chain. |
 
 Rows younger than `RECONCILE_AFTER` (10 minutes) are never touched — an in-flight finalize is indistinguishable from a strand by inspection.
+
+**The delete and the stamp take the same row lock** (2026-12-31). A delete rests on "no send has started", and `#finalize` stamps its signature on the row just before its bytes leave. The two could cross: the sweep read a row with no signature, a finalize stalled past the ten-minute gate stamped and sent, and the sweep then deleted on the copy it had read. So the sweep takes the row's lock and reads it again before it deletes; a signature that appeared since its chain read means a send it has not judged, and the row waits for the next sweep. `ContestsController#stamp_create_signature!` takes the same lock, and a row that is gone raises there, so nothing is sent for it (a bare `update!` on a deleted row matches nothing and raises nothing).
 
 **Do not gate the promote on a positive prize pool.** `create_contest` validation #5 accepts `any_fee_set || prize_pool > 0`, so a fee-charging contest with a zero prize pool is legal on chain; requiring a positive pool would delete a real, funded contest.
 
@@ -1387,6 +1390,54 @@ program's error named. A simulation that could not run does NOT stop the send:
 the node's own preflight still runs, and a brake that will not send because a
 read failed is worse than one that does.
 
+**The brake's time budget** (2026-12-31, `Solana::WallClock`). The client's
+wait budget and `Solana::Deadline` bound the sleeps between a call's attempts,
+not the time an attempt spends on the wire (10 seconds to connect, 30 to read,
+up to three attempts). Against a provider that accepts a request and never
+answers, each of the relay's three calls ran about 95 seconds, so a pause
+could take nearly five minutes to say anything. The relay is now bounded on
+the wall clock:
+
+| Budget | Seconds | Covers | When it is spent |
+|---|---|---|---|
+| `PRE_SEND_BUDGET` | 4, shared | the status read (and its verdict), then the simulation | The step is **skipped**, not waited on. The message names what was skipped. The node's preflight still judges the wire. |
+| `SEND_BUDGET` | 8 | the send | `send_unclear`: "The node did not answer the send within 8 seconds". Never `not_sent`: a send that was cut off may have left. |
+| `STATUS_BUDGET` | 4 | one status poll | `status_unread`. The page asks again in 2 seconds. |
+| `BUILD_BUDGET` | 8 | a pause or unpause build (state read, blockhash) | 422: "nothing was built and nothing was sent. Try again now." |
+| `CEILING_BUDGET` | 2 | the block-height read after a build | The ticket is sealed with no ceiling, so it never reads `expired`. |
+
+`#relay!` answers within 12 seconds (4 + 8), under half the router's 30.
+Measured with every step hung: 12.04 seconds
+(`BRAKE_WORST_CASE=1 bin/rails test test/services/solana/operator_relay_test.rb -n /worst/`).
+Four seconds is about ten times a healthy status read and simulation together
+and still fits the client's first retry; eight fits its first two around a
+slow send.
+
+**One wire.** The bytes sent are the bytes the wallet returned. The relay
+holds no key and builds nothing, so every retry of the send (the client posts
+again after a rate limit) carries the same transaction, with the same
+signature; the chain takes it once. A second, different transaction exists
+only when the operator builds and signs again on the page.
+
+A call that is cut off writes its `outbound_requests` row as a failure
+(`Solana::ClientLogger::CutOff`), not as a 200.
+
+Not bounded: the page load itself (`GET /admin/vault_state` reads the
+VaultState once, under the client's own timeouts). A page that is already
+open pauses within the budgets above.
+
+**The cache store may be down.** Every action of the two pages runs inside
+`CacheFailsafe.during` (`lib/cache_failsafe.rb`): a store operation that
+raises is a miss, a `fetch` runs its block, a write or delete answers false
+(the guard is prepended over `ActiveSupport::Cache::Store`, and in front of
+the live `Rails.cache` object, so a store class that defines `read` itself is
+covered too).
+That covers the navbar's reads, the engine's theme tag in the layout and the
+`Rails.cache.delete` in each confirm step, which used to turn a verified
+transaction into a 422. Production's Redis store swallows its own errors, so
+this was latent. Not covered: the Rack::Attack throttles, which run before
+any controller and rely on the store's own error handler.
+
 **No key, no new signing path.** `Solana::OperatorRelay` and
 `Solana::SignedRelay` hold no key and call no signer
 (`test/services/solana/operator_relay_test.rb` holds that with a source scan
@@ -1398,7 +1449,7 @@ and with a relay run while every key loader raises).
 |---|---|---|
 | `not_sent` | Refused, or the program refused it in simulation. Nothing left the server. | Final. Button back. |
 | `sent_unconfirmed` | The node took it; the chain has no final verdict. An error seen only at `processed` is this state too, with the message "FAILED (NOT FINAL)" and the error named: that block can still be dropped. | Keeps reading. After 30 seconds says so and gives the button back. |
-| `send_unclear` | The node gave no clean answer, or this app did not answer the page. | Keeps reading the chain by the signature. |
+| `send_unclear` | The node gave no clean answer, did not answer the send within 8 seconds, or this app did not answer the page. | Keeps reading the chain by the signature. |
 | `confirmed` | On chain, no error. | Verifies on the server, reloads. |
 | `failed` | Landed at `confirmed` or `finalized`, and the program returned an error (named, with its code). | Final. Button back. |
 | `expired` | Not found, more than five minutes after the build, and the chain's finalized block height is past the last valid height sealed into the ticket at the build. It can no longer land. A ticket built while the height could not be read never reaches this state. | Final. Button back. |
@@ -1421,7 +1472,16 @@ reports, and is not done.
 **Tests.** `test/services/solana/operator_relay_test.rb`,
 `test/controllers/admin/operator_relay_endpoints_test.rb`,
 `e2e/admin_vault_server_broadcast.spec.js` (the three actions in a browser, on
-a staged chain: `TestController#stage_operator_chain`).
+a staged chain: `TestController#stage_operator_chain`),
+`test/services/solana/wall_clock_test.rb`, `test/lib/cache_failsafe_test.rb`.
+
+**The drill.** `docs/operator-wallet-drill.md` is the checklist the owner runs
+with his own wallets on QA, then the two mainnet steps.
+
+**The test endpoints.** Every `TestController` action is refused outside test
+and development by one `before_action` (`require_test_or_development`); the
+routes' `unless Rails.env.production?` admits a staging dyno
+(`test/controllers/test_controller_env_guard_test.rb` asks every route).
 
 **The Phantom cash-out retry.** `prepare_send` used to refuse every row in
 `sending`, so after a failed or expired send the page's "start the cash-out

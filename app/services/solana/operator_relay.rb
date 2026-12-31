@@ -38,6 +38,38 @@ module Solana
     STATUS_WINDOW = 30.minutes
     LAPSE = OnchainSendVerdict::BLOCKHASH_LAPSE
 
+    # THE BRAKE'S TIME BUDGET, in wall-clock seconds (Solana::WallClock).
+    #
+    # Before these, each of the relay's three RPC calls could run for about 95
+    # seconds against a provider that accepts a request and never answers, so
+    # a pause could take nearly five minutes to tell the operator anything.
+    # #relay! now answers within TOTAL_BUDGET, whatever the provider does.
+    #
+    # PRE_SEND_BUDGET is shared by the status read and the simulation. Both
+    # are checks the send does not need: when the budget is spent they are
+    # SKIPPED, not waited on, and the node's own preflight judges the wire. A
+    # healthy provider answers each in well under half a second, so four
+    # seconds is about ten times the pair, and it still fits the client's
+    # first retry (a wait of 1 to 1.5 seconds) after a rate limit. A provider
+    # that has not answered two reads in four seconds is not healthy, and the
+    # brake stops asking it questions.
+    #
+    # SEND_BUDGET is the send's own. It is longer because the send is the
+    # point: eight seconds fits the client's first two retries (waits of 1 to
+    # 1.5 and 2 to 2.5 seconds) around a provider that answers slowly. Every
+    # retry posts the same bytes; nothing here can build a second wire.
+    #
+    # The two come to twelve seconds, under half of the 30 seconds at which
+    # the router cuts a request, so the page gets this server's own answer and
+    # never the router's error page.
+    #
+    # STATUS_BUDGET bounds one status poll. The page reads every two seconds;
+    # a read cut off here answers STATUS UNREAD and the next poll asks again.
+    PRE_SEND_BUDGET = 4
+    SEND_BUDGET = 8
+    TOTAL_BUDGET = PRE_SEND_BUDGET + SEND_BUDGET
+    STATUS_BUDGET = 4
+
     # What the operator is told. Every state is a statement of fact:
     #
     #   not_sent          nothing left this server
@@ -82,6 +114,9 @@ module Solana
                     "The status below is read from the chain.",
       send_expired: "SEND UNCLEAR. The node says the blockhash is too old, so the transaction was most likely not sent. " \
                     "The status below is read from the chain.",
+      send_no_answer: "SEND UNCLEAR. The node did not answer the send within #{SEND_BUDGET} seconds, so the transaction " \
+                      "may or may not be on its way. The status below is read from the chain.",
+      checks_skipped: "The RPC provider did not answer in time, so the %<checks>s skipped and the node's own check judged it.",
       confirmed: "CONFIRMED on chain.",
       failed: "FAILED on chain. The transaction landed and the program returned an error.",
       failed_not_final: "FAILED (NOT FINAL). The chain shows an error for this transaction, but not at a confirmed block yet. " \
@@ -129,10 +164,16 @@ module Solana
       Rails.application.message_verifier(VERIFIER)
     end
 
-    def initialize(client: nil, relay: nil, vault: nil)
+    # The budgets are arguments so a test can run a hung provider in a fraction
+    # of a second. Production passes none.
+    def initialize(client: nil, relay: nil, vault: nil, pre_send_budget: PRE_SEND_BUDGET, send_budget: SEND_BUDGET,
+                   status_budget: STATUS_BUDGET)
       @client = client
       @relay = relay
       @vault = vault
+      @pre_send_budget = pre_send_budget
+      @send_budget = send_budget
+      @status_budget = status_budget
     end
 
     # The operator's wallet returned signed bytes. Returns an Outcome; raises
@@ -170,39 +211,71 @@ module Solana
         end
       signature = message.signature
 
-      read, chain = relay.read_status(signature)
-      return chain_outcome(chain, signature, ticket) if read && chain
+      # Steps 3 and 4 share one deadline (PRE_SEND_BUDGET). A step the deadline
+      # cuts off, or finds already passed, is skipped and named to the operator.
+      wire = message.to_base64
+      pre_send = WallClock.clock + @pre_send_budget
+      skipped = []
 
       begin
-        relay.simulate!(message.to_base64)
+        known = WallClock.before(pre_send) do
+          read, chain = relay.read_status(signature)
+          chain_outcome(chain, signature, ticket) if read && chain
+        end
+        return known if known
+      rescue WallClock::Spent
+        skipped << "status read"
+      end
+
+      begin
+        WallClock.before(pre_send) { relay.simulate!(wire) }
       rescue SignedRelay::SimulationRefused => e
         return Outcome.new(state: :not_sent, signature: signature, message: MESSAGES[:not_sent_program],
                            err: e.err, detail: ErrorDetail.for(e.err))
       rescue SignedRelay::SimulationUnavailable => e
         Rails.logger.warn("[operator-relay] #{ticket['action']} #{signature} simulation unavailable, sending under the " \
                           "node's preflight: #{e.message.to_s[0, 200]}")
+      rescue WallClock::Spent
+        skipped << "simulation"
+      end
+      if skipped.any?
+        Rails.logger.warn("[operator-relay] #{ticket['action']} #{signature} skipped #{skipped.join(' and ')}: " \
+                          "no answer inside #{@pre_send_budget}s, sending under the node's preflight")
       end
 
-      sent = relay.broadcast(message.to_base64, signature: signature)
-      case sent.state
-      when :sent, :already_processed
-        Outcome.new(state: :sent_unconfirmed, signature: signature, message: MESSAGES[:sent_unconfirmed])
-      when :expired
-        Outcome.new(state: :send_unclear, signature: signature, message: MESSAGES[:send_expired])
-      else
-        Outcome.new(state: :send_unclear, signature: signature, message: MESSAGES[:send_unclear])
-      end
+      # Step 5, under its own budget. ONE wire: these are the bytes the wallet
+      # returned, and nothing on this path can build others. A send the budget
+      # cuts off may have left, so it is SEND UNCLEAR and never NOT SENT.
+      sent =
+        begin
+          WallClock.within(@send_budget) { relay.broadcast(wire, signature: signature) }
+        rescue WallClock::Spent
+          Rails.logger.warn("[operator-relay] #{ticket['action']} #{signature} send got no answer inside #{@send_budget}s")
+          nil
+        end
+      state, text =
+        case sent&.state
+        when :sent, :already_processed then [:sent_unconfirmed, MESSAGES[:sent_unconfirmed]]
+        when :expired then [:send_unclear, MESSAGES[:send_expired]]
+        when nil then [:send_unclear, MESSAGES[:send_no_answer]]
+        else [:send_unclear, MESSAGES[:send_unclear]]
+        end
+      Outcome.new(state: state, signature: signature, message: [text, skipped_note(skipped)].compact.join(" "))
     end
 
-    # What the chain says became of a ticket's transaction. Reads only.
+    # What the chain says became of a ticket's transaction. Reads only, and
+    # for STATUS_BUDGET seconds at most: a read cut off is STATUS UNREAD.
     def status(token:, admin_id:, actions: ACTIONS)
       ticket = open_ticket(token, admin_id: admin_id, actions: actions)
       signature = SignedRelay.built_signature(ticket.fetch("wire"))
+      unread = Outcome.new(state: :status_unread, signature: signature, message: MESSAGES[:status_unread])
 
-      read, chain = relay.read_status(signature)
-      return Outcome.new(state: :status_unread, signature: signature, message: MESSAGES[:status_unread]) unless read
-
-      chain_outcome(chain, signature, ticket)
+      WallClock.within(@status_budget) do
+        read, chain = relay.read_status(signature)
+        read ? chain_outcome(chain, signature, ticket) : unread
+      end
+    rescue WallClock::Spent
+      unread
     end
 
     # The facts of an opened ticket, for a caller that must act on them (the
@@ -285,6 +358,14 @@ module Solana
 
     def vault
       @vault ||= Vault.new(client: client)
+    end
+
+    # One sentence naming the pre-send checks that were skipped, or nil.
+    def skipped_note(skipped)
+      return nil if skipped.empty?
+
+      checks = skipped.size == 1 ? "#{skipped.first} was" : "#{skipped.join(' and the ')} were"
+      format(MESSAGES[:checks_skipped], checks: checks)
     end
 
     def open_ticket(token, admin_id:, actions:)

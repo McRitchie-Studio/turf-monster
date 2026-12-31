@@ -414,6 +414,58 @@ test.describe("The pause fails loudly", () => {
     expect(refused).toEqual([]);
   });
 
+  // THE BRAKE'S TIME BUDGET (turf-brake-hardening-and-drill). The provider
+  // takes every request and never answers. Each RPC call used to run about 95
+  // seconds, three in a row, before the page heard anything. The relay now
+  // answers inside twelve seconds (Solana::OperatorRelay::TOTAL_BUDGET), says
+  // SEND UNCLEAR, names the checks it skipped, and the page goes on reading.
+  test("SEND UNCLEAR inside the budget: a provider that never answers does not hold the brake", async ({ page, request }) => {
+    test.setTimeout(90_000);
+    await installPhantomLab(page);
+    await loginAdmin(page);
+    const refused = await watchBrowserRpc(page);
+    const answers = recordAnswers(page);
+    const wallets = await walletAddresses(page, request);
+    await stage(request, wallets, "active", "hang");
+
+    const isRelay = (r) => new URL(r.url()).pathname === "/admin/vault_state/relay";
+    const posted = page.waitForRequest(isRelay);
+    const relayed = page.waitForResponse(isRelay, { timeout: 40_000 });
+    await startPause(page, wallets);
+    await posted;
+    const postedAt = Date.now();
+    const response = await relayed;
+    const took = Date.now() - postedAt;
+
+    expect(response.status()).toBe(200);
+    const answer = await response.json();
+    expect(answer.state).toBe("send_unclear");
+    expect(answer.message).toContain("did not answer the send within 8 seconds");
+    expect(answer.message).toContain("the status read and the simulation were skipped");
+    expect(answer.tx_signature).toBeTruthy();
+    // Twelve seconds of budget, and what the browser and the test server add.
+    expect(took).toBeGreaterThan(11_000);
+    expect(took).toBeLessThan(16_000);
+
+    await expectState(page, "send_unclear");
+    await expect(panel(page).locator("[data-relay-message]")).toContainText("did not answer the send within 8 seconds");
+    await expect(panel(page).locator("[data-relay-signature]")).toHaveText(answer.tx_signature);
+    await shot(page, "10-pause-send-unclear-provider-hung");
+
+    // The wire left the server exactly once, and the status read that hangs
+    // too is cut off and shown as what it is.
+    expect((await chainCalls(request)).sent).toHaveLength(1);
+    await expectState(page, "status_unread");
+    await shot(page, "11-pause-status-unread-provider-hung");
+
+    // The provider recovers and the pause is on chain: the page says so.
+    const confirmed = page.waitForResponse((r) => new URL(r.url()).pathname === "/admin/vault_state/confirm", { timeout: 30_000 });
+    await retune(request, "confirmed");
+    expect((await confirmed).status()).toBe(200);
+    expect(answers.map((a) => a.state)).toContain("confirmed");
+    expect(refused).toEqual([]);
+  });
+
   test("a signed-out operator is told nothing was confirmed, not left waiting", async ({ page, request }) => {
     await installPhantomLab(page);
     await loginAdmin(page);

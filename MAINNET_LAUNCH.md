@@ -333,8 +333,8 @@ Do this with a real Phantom wallet on mainnet. Plan to spend ~$5.
       on mainnet — but the same flag also sells 3 entry tokens for $5, so unset it when you finish.
 - [ ] **Withdraw $5** — succeeds (under $100 cap). `daily_withdrawn` on-chain = 5_000_000.
 - [ ] **Attempt to withdraw $96 more** — succeeds (cumulative $101 would fail, but $96 makes $101 wait — actually $5 + $96 = $101 so this should FAIL with WithdrawDailyCapExceeded). Confirm the cap fires.
-- [ ] **Pause vault** via the (yet-to-be-built) /admin/vault_state UI or via a one-shot script. Confirm deposit + withdraw return VaultPaused.
-- [ ] **Unpause**. Confirm operations resume.
+- [ ] **Pause vault** at `/admin/vault_state` (2 signatures: the server key and one Phantom wallet). Confirm a paid entry returns VaultPaused. The steps, and what each state on the page means: `docs/operator-wallet-drill.md`, "Then on mainnet".
+- [ ] **Unpause** on the same page (3 signatures: the server key and two Phantom wallets). Confirm operations resume.
 
 ---
 
@@ -359,7 +359,7 @@ Do this with a real Phantom wallet on mainnet. Plan to spend ~$5.
 
 If something goes wrong post-launch:
 
-1. **Suspected exploit**: pause the vault immediately via a **`VaultState` 2-of-3 cosign** — `pause` is a turf-vault instruction gated by `vault_state.validate_multisig`, NOT a Squads transaction; Squads governs program upgrades only (use the M5 UI once built, or a one-shot script). Pause is one TX away and stops all user-facing funds movement.
+1. **Suspected exploit**: pause the vault immediately via a **`VaultState` 2-of-3 cosign** — `pause` is a turf-vault instruction gated by `vault_state.validate_multisig`, NOT a Squads transaction; Squads governs program upgrades only. The page is `/admin/vault_state` (`docs/operator-wallet-drill.md`); there is no script. Pause is one TX away and stops all user-facing funds movement.
 2. **Bad Rails deploy**: `heroku rollback --app turf-monster-mainnet` — instant revert.
 3. **Bad program deploy**: roll forward, not back. Build a fix + new buffer + `node scripts/squad-upgrade.js`. There's no "downgrade" path on Solana — but the program data is forward-compatible if you preserve the layout.
 
@@ -374,5 +374,5 @@ The vault paused state DOES persist across program upgrades (it's in VaultState,
 - H3 — `wallet: Signer` on create_user_account (username squatting)
 - H5 — per-day cap on mint_entry_token
 - H6 — time-based on-chain contest lock
-- M5 UI — vault pause/unpause admin page (prompt provided)
+- M5 UI — vault pause/unpause admin page: built (`/admin/vault_state`; drill in `docs/operator-wallet-drill.md`)
 - H1 UI — first-deploy initialize page (prompt provided)

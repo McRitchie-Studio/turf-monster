@@ -30,22 +30,39 @@ module Solana
       getGenesisHash
     ].freeze
 
+    # Recorded as the error of a call that was cut off before it returned.
+    class CutOff < StandardError
+      def initialize(message = "the call was cut off before the RPC provider answered")
+        super
+      end
+    end
+
     private
 
     def call(method, params = [])
       started = Time.current
       result = nil
       error  = nil
+      returned = false
 
       begin
         result = super
+        returned = true
+        result
       rescue => e
         error = e
+        returned = true
         raise
       ensure
+        # A call that neither returned nor raised a StandardError was cut off
+        # from outside (Solana::WallClock, or the process stopping). It is a
+        # failure, and the row says so: without this it was written as a 200
+        # with no result, which for a sendTransaction reads as a clean send.
+        error ||= CutOff.new unless returned
         stats = rpc_call_stats(error)
+        # The row is a database write, so a cut that arrives now waits for it.
         if log_outbound?(method, error, stats)
-          begin
+          Solana::WallClock.uninterrupted do
             OutboundRequestLogger.record!(
               service:       "solana_rpc",
               method:        method.to_s,

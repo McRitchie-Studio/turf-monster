@@ -32,6 +32,13 @@
 #     holds a uniquely-indexed slug its creator cannot reuse, and it is the only
 #     thing standing between that creator and a clean retry.
 #
+#     A row that carries a signature is judged by the chain's verdict on that
+#     signature first (#delete_or_flag!). And the delete itself runs under the
+#     row's lock, after a re-read: #finalize stamps its signature under the
+#     same lock just before it sends, so a send that started after this
+#     service's chain read is seen here, and the row is left for the next
+#     sweep. A row that holds a PDA is never deleted on a stale read.
+#
 #   PDA UNKNOWN  → LEAVE IT. An RPC fault is not evidence of absence. This is
 #     the one place this service deliberately differs from
 #     Entries::OnchainReconciler#onchain_account_exists?, which folds an RPC
@@ -41,7 +48,7 @@
 #     asks again.
 #
 #   PDA ABSENT, SIGNATURE RECORDED → ASK THE CHAIN ABOUT THE SIGNATURE. A row
-#     carrying `onchain_tx_signature` was broadcast (finalize stamps it after
+#     carrying `onchain_tx_signature` was broadcast (finalize stamps it before
 #     its send; Contest#create_onchain! stamps it just before the server-funded
 #     send). It is deleted only on a CONFIRMED MISS: the signature failed on
 #     chain, or it is still absent from a history-searched getSignatureStatuses
@@ -209,6 +216,9 @@ module Contests
     # No PDA. Delete the squatting row — unless something about it says a human
     # should look first.
     def delete_or_flag!(contest, pda_b58)
+      # The signature every read below is about: nil for a row no send has
+      # stamped. The delete at the end re-checks it under the row's lock.
+      judged_signature = contest.onchain_tx_signature
       if contest.onchain_tx_signature.present?
         case (verdict = signature_verdict(contest))
         when :failed, :never_landed
@@ -247,8 +257,37 @@ module Contests
                               "a delete would destroy or orphan them")
       end
 
+      # THE DELETE IS TAKEN UNDER THE ROW'S LOCK, ON THE FACTS THAT WERE JUDGED.
+      #
+      # A row with a PDA and no signature has no send to ask the chain about,
+      # so its delete rests on one thing: no send has started. Every create
+      # stamps its signature on the row before its bytes leave
+      # (ContestsController#stamp_create_signature!, Contest#hold_for_broadcast!).
+      # The two could still cross. This sweep read "no signature, no PDA", a
+      # stalled finalize then stamped and sent, and the `destroy!` below ran
+      # on the copy read before the stamp: a funded contest with no row, the
+      # failure the write-ahead row exists to prevent.
+      #
+      # So the lock is taken and the row is read again under it. A signature
+      # that appeared (or changed) since the verdict means a send this sweep
+      # has not judged, and the row is left for the next one. The finalize
+      # stamp takes the same lock: it lands before this delete and is seen
+      # here, or after it and finds no row, and then it sends nothing.
       slug = contest.slug
-      contest.destroy!
+      deleted = contest.with_lock do
+        if contest.pending? && contest.onchain_tx_signature == judged_signature
+          contest.destroy!
+          true
+        else
+          false
+        end
+      end
+      unless deleted
+        Rails.logger.info("[contest_reconciler][skip] #{slug} changed between the chain read and the delete " \
+                          "(status=#{contest.status}, signature #{contest.onchain_tx_signature.present? ? 'stamped' : 'none'}); left for the next sweep")
+        return :skipped
+      end
+
       Rails.logger.info(
         "[contest_reconciler][deleted] #{slug} pda=#{pda_b58} absent on chain — " \
         "no broadcast landed, slug released"
@@ -264,7 +303,7 @@ module Contests
     # The window is anchored on the LATER of created_at and updated_at. Both
     # writers stamp the signature at or after the moment its blockhash was
     # fetched — Contest#hold_for_broadcast! just before the server-funded send,
-    # ContestsController#finalize just after the Phantom wire's send — so the
+    # ContestsController#finalize just before the Phantom wire's send — so the
     # later stamp can only push "lapsed" later, never earlier. Anchoring on
     # created_at alone could declare a create sent long after the row was
     # written dead while it is still landable.

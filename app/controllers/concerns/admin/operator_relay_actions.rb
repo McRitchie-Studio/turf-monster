@@ -24,6 +24,11 @@ module Admin
     RELAY_LIMIT = 10   # a minute, per admin. A brake pulled ten times a minute is not a brake.
     STATUS_LIMIT = 60  # a minute, per admin. The page reads every two seconds.
 
+    # Wall-clock seconds (Solana::WallClock), beside the relay's own budget
+    # (Solana::OperatorRelay::TOTAL_BUDGET). See the two methods that use them.
+    BUILD_BUDGET = 8
+    CEILING_BUDGET = 2
+
     # WHERE THE OPERATOR'S PAGE MAY CONNECT: this app, and the session
     # recorder. The app-wide policy says `connect-src 'self' https: wss:`,
     # which a page that sent its own transactions to an RPC provider needed.
@@ -48,6 +53,11 @@ module Admin
     ].freeze
 
     included do
+      # Every action of the brake's two pages works with the cache store down
+      # (lib/cache_failsafe.rb). Prepended, so the navbar reads that run as
+      # before_actions are inside it, and so is the render of the layout.
+      prepend_around_action :run_with_cache_failsafe
+
       content_security_policy(only: :show) do |policy|
         policy.connect_src :self, *LOGROCKET_CONNECT_SOURCES
       end
@@ -96,6 +106,10 @@ module Admin
 
     private
 
+    def run_with_cache_failsafe(&block)
+      CacheFailsafe.during(&block)
+    end
+
     # Seal the ticket for a wire a build action has just returned. `fee_payer`
     # is read here, where the builder has just used the server's key, so the
     # relay never loads one.
@@ -117,14 +131,34 @@ module Admin
     end
 
     def operator_relay_ticket(action, wire, facts)
-      # The ceiling on the block height this wire can land in, read after the
-      # build. Never raises and waits five seconds at most; nil means the
-      # status read will never call this transaction NEVER LANDED.
       Solana::OperatorRelay.issue(
         action: action, wire: wire, admin_id: current_user.id,
         facts: facts.merge(fee_payer: Solana::Keypair.admin.to_base58),
-        last_valid_block_height: OnchainSendVerdict.blockhash_ceiling(Solana::Config.client)
+        last_valid_block_height: operator_relay_ceiling
       )
+    end
+
+    # The ceiling on the block height this wire can land in, read after the
+    # build. Never raises, and takes CEILING_BUDGET seconds at most: the wire
+    # is built and the operator is waiting to sign it. nil means the status
+    # read will never call this transaction NEVER LANDED.
+    def operator_relay_ceiling
+      Solana::WallClock.within(CEILING_BUDGET) { OnchainSendVerdict.blockhash_ceiling(Solana::Config.client) }
+    rescue Solana::WallClock::Spent
+      Rails.logger.warn("[operator-relay] block height unread inside #{CEILING_BUDGET}s, ticket sealed with no ceiling")
+      nil
+    end
+
+    # The reads and the build of a pause or an unpause, for BUILD_BUDGET
+    # seconds at most. A build needs a blockhash, so it cannot go on without
+    # the RPC provider; what the bound buys is an answer the operator can act
+    # on in seconds, where the same hang used to hold the page for minutes.
+    # Nothing is signed by a wallet or sent before this returns.
+    def within_operator_build_budget(&block)
+      Solana::WallClock.within(BUILD_BUDGET, &block)
+    rescue Solana::WallClock::Spent
+      raise "The RPC provider did not answer in #{BUILD_BUDGET} seconds, so nothing was built and nothing was sent. " \
+            "Try again now."
     end
 
     def operator_relay_throttled?(bucket, limit)
