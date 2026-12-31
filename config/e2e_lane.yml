@@ -1402,7 +1402,14 @@
 # came in e2e/proof_of_reserves.spec.js for the server read: balances with no browser RPC call
 # and no failed request, Refresh, and the unavailable state. Chromium, no skip. Checked with
 # bin/e2e-lane-derive.
-total_specs: 636
+# 636 -> 638 (turf-wallet-flows-server-broadcast): the browser makes no Solana RPC call. Two
+# specs came: e2e/offramp_house_pays_fee.spec.js gained the failed, expired and still-confirming
+# answers of the server's send status, and e2e/username_rename_callback_registration.spec.js
+# gained the wallet-signed rename handed to the server's relay. The existing specs in those two
+# files and in e2e/rpc_url_public.spec.js were rewritten in place: each now answers 403 to any
+# browser JSON-RPC request (e2e/no_browser_rpc.js, a helper and not a spec) and asserts none was
+# made. Chromium, no skip. Derived with bin/e2e-lane-derive --write.
+total_specs: 638
 # The @devnet specs, all of them in e2e/devnet-smoke.spec.js, excluded from the PR lane by
 # `--grep-invert "@devnet"` because they need funded devnet wallets: the secrets
 # SOLANA_BOT_KEY and MACK_DEVNET_KEY (never literals; test/lib/committed_secret_key_guard_test.rb).
@@ -1846,7 +1853,9 @@ allowed_skips: 4
 # chromium, no skip.
 # 612 -> 614 (turf-contests-header-stacking): the two contests_header_stacking specs beside
 # total_specs above; chromium, no skip.
-executed: 615
+# 615 -> 617 (turf-wallet-flows-server-broadcast): the two specs beside total_specs above;
+# chromium, no skip.
+executed: 617
 # The ONE sanctioned exclusion. bin/e2e-executed-set-check refuses any executed spec whose
 # title carries this tag, and test/lib/ci_workflow_triggers_test.rb pins the CI command to
 # this EXACT value — so widening the filter to `@devnet|something` is a test failure, not a
