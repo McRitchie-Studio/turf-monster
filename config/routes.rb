@@ -490,6 +490,7 @@ Rails.application.routes.draw do
     post "offramp/prepare_send", to: "cdp/offramp_sends#prepare", as: :cdp_offramp_prepare_send, format: false
     post "offramp/cosign_send",  to: "cdp/offramp_sends#cosign", as: :cdp_offramp_cosign_send, format: false
     post "offramp/sent",         to: "cdp/offramp_sends#sent",    as: :cdp_offramp_sent
+    post "offramp/send_status",  to: "cdp/offramp_sends#send_status", as: :cdp_offramp_send_status
   end
 
   post "add_funds", to: "users#add_funds"

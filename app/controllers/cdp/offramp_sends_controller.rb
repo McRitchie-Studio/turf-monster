@@ -14,10 +14,14 @@ module Cdp
   #        zero SOL can still withdraw (phantom-cashout-needs-sol).
   #   POST /cdp/offramp/cosign_send   — Phantom (web3): validates the
   #        Phantom-signed wire against what THIS server prepared, fills the
-  #        admin (fee payer) signature slot, simulates the result, and hands
-  #        back the fully-signed bytes for the client to broadcast only when the
-  #        simulation passes. One cosign per row, and at most
+  #        admin (fee payer) signature slot, simulates the result, claims the
+  #        row, and BROADCASTS it through the app's own RPC provider. The
+  #        browser is handed the signature, never the bytes, and makes no
+  #        Solana RPC call. One cosign per row, and at most
   #        CdpRampTransaction::MAX_FAILED_SENDS failed landings per row.
+  #   POST /cdp/offramp/send_status   — Phantom (web3): the confirmation poll.
+  #        The server asks the chain; confirmed, failed and expired are
+  #        terminal.
   #   POST /cdp/offramp/sent          — Phantom (web3): records the
   #        client-reported signature AFTER verifying it on-chain (never trust
   #        an unverified client signature — the Lazarus recover_pending_entry
@@ -185,8 +189,8 @@ module Cdp
 
         if signed
           # THE PRE-FLIGHT: simulate the house-signed bytes BEFORE the claim and
-          # BEFORE they leave. The browser broadcasts this wire with
-          # skipPreflight:true, so no node checks it after us, and a wire that
+          # BEFORE they leave. The send below skips the node's own preflight,
+          # so no node checks it after us, and a wire that
           # fails on chain still charges its fee payer — the house. On a failed
           # or unrunnable simulation this raises Vault::PreflightRejected: the
           # bytes are dropped, no claim was taken, and the row is exactly as the
@@ -217,8 +221,33 @@ module Cdp
 
         case outcome
         when :ok
+          # THE SERVER BROADCASTS, after the claim and never before it.
+          #
+          # The browser used to be handed these bytes and send them itself,
+          # against the endpoint the layout gave every visitor. On mainnet that
+          # endpoint answers 403 to a browser, so the cash-out was signed,
+          # house-signed, claimed, and never sent. The keyed provider cannot go
+          # to a browser, so the wire now leaves from here, through
+          # Solana::Config.client, and the bytes are not returned at all.
+          #
+          # NOTHING NEW IS SIGNED. The cosign above is the same one; this is
+          # the send that used to follow it in the page. skip_preflight because
+          # #preflight_cosigned_wire! has just simulated these exact bytes, and
+          # it matches what the page sent.
+          #
+          # THE ANSWER TO THE SEND IS NOT A VERDICT (Solana::SignedRelay). The
+          # row is :sending with its signature and broadcast_at either way, so
+          # #send_status and Cdp::OfframpRelayVerifyJob ask the chain, and a
+          # retry goes back through #rearm_verdict, which rewinds on a
+          # definitive answer only.
+          broadcast = Solana::SignedRelay.new(client: vault.client)
+                                         .broadcast(cosigned[:signed_tx], signature: cosigned[:signature], skip_preflight: true)
+          Cdp::OfframpRelayVerifyJob.schedule(@ramp)
           render json: {
-            signed_tx: cosigned[:signed_tx],
+            ok: true,
+            status: @ramp.status,
+            state: "pending",
+            broadcast: broadcast.state.to_s,
             tx_signature: cosigned[:signature],
             wallet_address: @ramp.wallet_address
           }
@@ -278,9 +307,59 @@ module Cdp
       render json: { error: e.message }, status: :unprocessable_entity
     end
 
+    # Phantom mode: what became of the cash-out wire the server broadcast in
+    # #cosign. The page polls this; it makes no Solana RPC call of its own.
+    #
+    #   confirmed  landed. Verified as this wallet's transfer and recorded
+    #              (#mark_sent!), and the Coinbase status poll is nudged.
+    #   failed     landed with an error. No USDC moved. The row is left as it
+    #              is: the next #cosign counts the failure and re-arms it.
+    #   expired    never landed and its blockhash no longer can. Same.
+    #   pending    anything else, including a status read that failed.
+    def send_status
+      return render_mode_error("Phantom") unless @ramp.wallet_web3?
+      if Solana::RelayThrottle.over?("offramp_status", @ramp.wallet_address, limit: 60)
+        return render json: { error: "Too many requests. Please wait a minute." }, status: :too_many_requests
+      end
+
+      signature = @ramp.sent_signature.to_s
+      return render json: send_state("confirmed", signature) if @ramp.sent? || @ramp.success?
+      unless @ramp.sending? && signature.present?
+        return render json: send_state(@ramp.failed? ? "failed" : "idle", signature)
+      end
+
+      read, status = Solana::SignedRelay.new.read_status(signature)
+      return render json: send_state("pending", signature) unless read
+
+      case @ramp.send_verdict(status)
+      when :landed
+        # No semantic re-verification here, unlike #sent: this signature was
+        # not reported by a client. #cosign derived it from the wire it had
+        # just judged and house-signed, and stamped it before the send.
+        rescue_and_log(target: @ramp, parent: current_user) do
+          @ramp.mark_sent!(signature)
+          OfframpPollJob.schedule_initial(@ramp)
+        end
+        render json: send_state("confirmed", signature)
+      when :failed
+        render json: send_state("failed", signature,
+                                "The transfer failed on Solana, so no USDC was sent. Please start the cash-out again.")
+      when :never_landed
+        render json: send_state("expired", signature,
+                                "The transfer was not sent in time, so no USDC was sent. Please start the cash-out again.")
+      else
+        render json: send_state("pending", signature)
+      end
+    rescue StandardError
+      render json: send_state("pending", @ramp.sent_signature.to_s)
+    end
+
     # Phantom mode: record the client-reported signature so the poll job can
     # reconcile. Verified on-chain first — found, no err, and signed by the
     # ramp's wallet.
+    #
+    # NO LONGER CALLED BY THIS APP'S PAGE: the server broadcasts in #cosign and
+    # the page polls #send_status. Kept for a page loaded before that ship.
     def sent
       return render_mode_error("Phantom") unless @ramp.wallet_web3?
 
@@ -323,6 +402,10 @@ module Cdp
     # §10: refuse sends inside the last 3 minutes of the cashout window
     # (mirrors Cdp::OfframpSendJob::DEADLINE_SAFETY — the job re-checks).
     SEND_DEADLINE_SAFETY = 3.minutes
+
+    def send_state(state, signature, message = nil)
+      { ok: true, state: state, status: @ramp.status, tx_signature: signature.presence, message: message }.compact
+    end
 
     def set_ramp
       @ramp = current_user.cdp_ramp_transactions.offramp
