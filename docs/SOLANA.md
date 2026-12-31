@@ -1267,8 +1267,8 @@ through `Solana::ReserveReader`:
   Read-only: no key, no signature, no transaction.
 - The answer is cached 45 seconds (`FRESH_FOR`) in `Rails.cache`, so the
   provider sees about one call per window whatever the traffic. A failed read
-  is held 15 seconds (`FAILURE_HOLD`). `proof_of_reserves/ip` in
-  `config/initializers/rack_attack.rb` is the backstop when the cache is down.
+  is held 15 seconds (`FAILURE_HOLD`). The `proof_of_reserves/ip` throttle caps one IP on a cold
+  window. A Redis outage turns off both (they share it); every load then reads the chain.
 - It checks before it trusts: the program owns the Contest account, the
   discriminator is `Contest`, the pool is a 165-byte SPL token account of
   `USDC_MINT`. Anything else is `:unreadable`.
