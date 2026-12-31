@@ -497,14 +497,14 @@ The app owns no footer markup: its content is facts in
 `config/initializers/studio.rb` (`config.site_footer`).
 
 - **What it carries.** The mark and the two-part wordmark, the tagline, the
-  contact email, three link columns (Play, Transparency, Company: sixteen links),
+  contact email, three link columns (Play, Transparency, Company: seventeen links),
   a legal line (Terms of Service · Privacy Policy · Play responsibly) and the ©
   line ("McRitchie Studio. Turf Monster is a game of skill."). The Company
   column is the site-legitimacy set underwriters and wallet scanners look for;
   `test/integration/site_footer_test.rb` pins every link by render.
 - **The Chat link, admins only.** An admin also sees a fourth column, Contact, with
   one link, Chat, to `/chat` (`config.site_footer_chat_path`; docs/AGENT_CHAT.md).
-  A visitor and a player keep the three columns and sixteen links. The engine adds
+  A visitor and a player keep the three columns and seventeen links. The engine adds
   the column because no column is headed Contact, and the link follows
   `Studio.agent_chat_allowed`. The same test pins both footers.
 - **What it does not.** No address, no map, no phone, by the operator's
