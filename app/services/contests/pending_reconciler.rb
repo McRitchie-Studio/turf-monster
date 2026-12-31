@@ -32,6 +32,13 @@
 #     holds a uniquely-indexed slug its creator cannot reuse, and it is the only
 #     thing standing between that creator and a clean retry.
 #
+#     A row that carries a signature is judged by the chain's verdict on that
+#     signature first (#delete_or_flag!). And the delete itself runs under the
+#     row's lock, after a re-read: #finalize stamps its signature under the
+#     same lock just before it sends, so a send that started after this
+#     service's chain read is seen here, and the row is left for the next
+#     sweep. A row that holds a PDA is never deleted on a stale read.
+#
 #   PDA UNKNOWN  → LEAVE IT. An RPC fault is not evidence of absence. This is
 #     the one place this service deliberately differs from
 #     Entries::OnchainReconciler#onchain_account_exists?, which folds an RPC

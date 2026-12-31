@@ -429,7 +429,6 @@ class TestController < ApplicationController
   # It installs a live cache store, as #warm_entry_tokens does and for the same
   # reason; #reseed restores the configured one.
   def stage_reserves
-
     require Rails.root.join("test/support/reserve_fixtures").to_s
     Rails.cache = ActiveSupport::Cache::MemoryStore.new if Rails.cache.is_a?(ActiveSupport::Cache::NullStore)
 
@@ -484,6 +483,8 @@ class TestController < ApplicationController
   #   refuse     the simulation refuses the wire (6046)
   #   send_down  the send times out
   #   unread     the status read fails
+  #   hang       every call takes the request and never answers (60 seconds):
+  #              the relay's wall-clock budget is what ends each one
   #
   # Process-wide, like #stage_reserves: the lane runs one server and one
   # worker. #reseed removes it; so does `chain: off`.
@@ -521,7 +522,6 @@ class TestController < ApplicationController
   # review-app dyno, and this action replaces the chain client and seats
   # wallets in the signer list for the whole process, with no sign-in.
   def stage_operator_chain
-
     require Rails.root.join("test/support/relay_stub_client").to_s
     self.class.unstage_operator_chain!
     return render json: { ok: true, staged: false } if params[:chain] == "off"
@@ -540,6 +540,7 @@ class TestController < ApplicationController
     when "refuse" then client.simulation = { "err" => STAGED_CHAIN_ERR, "logs" => [] }
     when "send_down" then client.send_answer = Solana::Client::RpcError.new("Net::ReadTimeout")
     when "unread" then client.status = Solana::Client::RpcError.new("HTTP 503")
+    when "hang" then client.status = client.simulation = client.send_answer = RelayStubClient::Hang.new(60)
     end
     admin = Solana::Keypair.admin.to_base58
     signers = [admin, *wallets]
@@ -560,7 +561,6 @@ class TestController < ApplicationController
   # wire the SERVER sent, and how often it simulated and read a status.
   # #retune_operator_chain changes the staged answers and keeps this record.
   def operator_chain_calls
-
     staged = self.class.staged_operator_chain
     return render json: { staged: false } unless staged
 
@@ -572,7 +572,6 @@ class TestController < ApplicationController
   # Change what the staged chain answers WITHOUT replacing it, so a spec can
   # watch one transaction go from unconfirmed to its final state.
   def retune_operator_chain
-
     staged = self.class.staged_operator_chain
     return render json: { error: "no staged chain" }, status: :unprocessable_entity unless staged
 
@@ -798,7 +797,6 @@ class TestController < ApplicationController
   # guard only blocks production; never let a staging / review-app dyno
   # (RAILS_ENV != production) serve it.
   def grant_web3_wallet
-
     email = params[:email].to_s.strip.downcase
     return render json: { error: "email required" }, status: :unprocessable_entity if email.blank?
 
@@ -829,7 +827,6 @@ class TestController < ApplicationController
   # blocks production, so we additionally hard-gate to test/development here:
   # never let a staging / review-app dyno (RAILS_ENV != production) serve it.
   def magic_link_token
-
     contest = Contest.find_by(slug: params[:contest].presence)
     # A spec may name where the link lands (the claim-mode confirmation), under
     # the same check the /signin card applies before forwarding one.
@@ -852,7 +849,6 @@ class TestController < ApplicationController
   # path produced; an endpoint that built its own would let the two drift and the
   # e2e would certify a fiction.
   def entry_gift_link
-
     gift = EntryGift.where(recipient_email: params[:email].to_s.strip.downcase)
                     .order(:created_at).last
     return render json: { ok: false, error: "no gift for that address" }, status: :not_found if gift.nil?

@@ -367,6 +367,23 @@ class CdpRampTransactionTest < ActiveSupport::TestCase
     end
   end
 
+  # The stamp's other condition, `returned_at: nil`, on its own: both objects
+  # read the row before either stamped, so the stale object's own
+  # `returned_at.blank?` check passes. Only the WHERE clause keeps the first
+  # return's time.
+  test "mark_returned! does not move a return time a rival stamped after it loaded" do
+    stale, rival = stale_and_rival(status: "token_minted")
+    assert rival.mark_returned!
+    first = CdpRampTransaction.find(stale.id).returned_at
+    assert_nil stale.returned_at, "CONTROL: the stale object still reads no return"
+
+    travel 1.minute do
+      stale.mark_returned!
+    end
+
+    assert_equal first, CdpRampTransaction.find(stale.id).returned_at
+  end
+
   test "mark_token_minted! does not move a row that left initiated after it loaded" do
     stale, rival = stale_and_rival(status: "initiated")
     rival.mark_returned!
