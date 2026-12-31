@@ -352,20 +352,24 @@ module Solana
     # chain confirms it. NEVER LANDED needs the finalized block height past
     # the ticket's ceiling; with no readable height it stays unconfirmed.
     def chain_outcome(chain, signature, ticket)
-      verdict = TicketSend.new(ticket).chain_send_verdict(chain, client: client) { relay.reread_status(signature) }
-      case verdict
+      # The error shown is the JUDGED status's (OnchainSendVerdict::Judgment):
+      # when the first read was absent the verdict comes from the second, and
+      # `chain` is then nil.
+      judged = TicketSend.new(ticket).judge_send(chain, client: client) { relay.reread_status(signature) }
+      err = judged.err
+      case judged.verdict
       when :landed
         Outcome.new(state: :confirmed, signature: signature, message: MESSAGES[:confirmed])
       when :failed
-        Rails.logger.warn("[operator-relay] #{ticket['action']} #{signature} failed on chain err=#{chain['err'].inspect.to_s[0, 200]}")
-        Outcome.new(state: :failed, signature: signature, message: MESSAGES[:failed], err: chain["err"],
-                    detail: ErrorDetail.for(chain["err"]))
+        Rails.logger.warn("[operator-relay] #{ticket['action']} #{signature} failed on chain err=#{err.inspect.to_s[0, 200]}")
+        Outcome.new(state: :failed, signature: signature, message: MESSAGES[:failed], err: err,
+                    detail: ErrorDetail.for(err))
       when :never_landed
         Outcome.new(state: :expired, signature: signature, message: MESSAGES[:expired])
       else
-        if chain && chain["err"]
+        if err
           Outcome.new(state: :sent_unconfirmed, signature: signature, message: MESSAGES[:failed_not_final],
-                      err: chain["err"], detail: ErrorDetail.for(chain["err"]))
+                      err: err, detail: ErrorDetail.for(err))
         else
           Outcome.new(state: :sent_unconfirmed, signature: signature, message: MESSAGES[:pending])
         end

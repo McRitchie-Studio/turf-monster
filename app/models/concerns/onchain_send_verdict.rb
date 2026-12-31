@@ -159,21 +159,38 @@ module OnchainSendVerdict
   # The block returns the status value (nil for none), or raises: Unread, or
   # any read fault. A raise from the block or from the proof is answered
   # :ambiguous.
-  def chain_send_verdict(status, client:, now: Time.current)
-    return send_verdict(status, now: now) unless status.nil?
+  def chain_send_verdict(status, client:, now: Time.current, &)
+    judge_send(status, client: client, now: now, &).verdict
+  end
+
+  # A verdict TOGETHER WITH THE STATUS IT WAS JUDGED ON. The two must travel
+  # as one value: when the caller's own read was absent, the verdict comes
+  # from the SECOND read, and that read can show a landing or a failure. A
+  # caller that then reads `err` off its first (nil) status raises, or worse,
+  # reports the wrong transaction's error. Every caller that logs, shows or
+  # stores what the chain said reads it from here.
+  Judgment = Struct.new(:verdict, :status) do
+    # The chain's error for a :failed verdict; nil for every other.
+    def err = status.is_a?(Hash) ? status["err"] : nil
+  end
+
+  # #chain_send_verdict's full answer (see there for the read order).
+  def judge_send(status, client:, now: Time.current)
+    return Judgment.new(send_verdict(status, now: now), status) unless status.nil?
 
     ensure_send_ceiling!(client)
-    return :ambiguous unless blockhash_lapsed?(now: now)
+    return Judgment.new(:ambiguous, nil) unless blockhash_lapsed?(now: now)
 
     proof = send_expiry_proof(client)
-    return :ambiguous if proof.blank?
+    return Judgment.new(:ambiguous, nil) if proof.blank?
 
-    send_verdict(yield, **proof, now: now)
+    reread = yield
+    Judgment.new(send_verdict(reread, **proof, now: now), reread)
   rescue StandardError => e
     # Every fault lands here on purpose, a defect in a proof included: the
     # only answer a failed proof may give is the one that rewinds nothing.
     Rails.logger.warn("[send_verdict] proof or re-read failed, answering ambiguous: #{e.class}")
-    :ambiguous
+    Judgment.new(:ambiguous, status)
   end
 
   # What the chain says about whether this row's wire can still land, as the

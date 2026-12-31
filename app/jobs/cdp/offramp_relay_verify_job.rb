@@ -48,11 +48,15 @@ module Cdp
 
       case verdict
       when :landed
-        ramp.mark_sent!(ramp.sent_signature)
-        OfframpPollJob.schedule_initial(ramp)
-        Rails.logger.info("[cdp][relay] #{ramp.partner_user_ref} confirmed on chain sig=#{ramp.sent_signature}")
+        # Recorded only on the row that still names the signature judged
+        # (CdpRampTransaction#mark_sent! is conditional on it). A row that
+        # moved on was settled by whoever moved it.
+        if ramp.mark_sent!(signature)
+          OfframpPollJob.schedule_initial(ramp)
+          Rails.logger.info("[cdp][relay] #{ramp.partner_user_ref} confirmed on chain sig=#{signature}")
+        end
       when :failed, :never_landed
-        Rails.logger.warn("[cdp][relay] #{ramp.partner_user_ref} sig=#{ramp.sent_signature} #{verdict}; awaiting the user's retry")
+        Rails.logger.warn("[cdp][relay] #{ramp.partner_user_ref} sig=#{signature} #{verdict}; awaiting the user's retry")
       else
         self.class.schedule(ramp) if window_open?(ramp)
       end

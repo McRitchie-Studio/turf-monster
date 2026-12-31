@@ -198,11 +198,14 @@ module Usernames
       read, chain = relay.read_status(signature)
       return outcome(:pending, row, signature: signature) unless read
 
-      case verdict(row, chain, signature)
+      # The judgment carries the status it was judged on: the second read's
+      # when the first was absent, so the error below is never read off nil.
+      judged = judge(row, chain, signature)
+      case judged.verdict
       when :landed
         outcome(:confirmed, row, signature: signature)
       when :failed
-        Rails.logger.warn("[rename] #{row.slug} failed on chain err=#{chain['err'].inspect.to_s[0, 200]}")
+        Rails.logger.warn("[rename] #{row.slug} failed on chain err=#{judged.err.inspect.to_s[0, 200]}")
         close(row, "failed")
         outcome(:failed, row, signature: signature)
       when :never_landed
@@ -355,9 +358,9 @@ module Usernames
     # submitted row measures it from the broadcast. A pending row was never
     # reported as sent, so it measures from its creation (PendingAnchor): the
     # wallet may have sent the wire at any moment since.
-    def verdict(row, chain, signature)
-      judged = row.submitted? ? row : PendingAnchor.new(row)
-      judged.chain_send_verdict(chain, client: client) { relay.reread_status(signature) }
+    def judge(row, chain, signature)
+      subject = row.submitted? ? row : PendingAnchor.new(row)
+      subject.judge_send(chain, client: client) { relay.reread_status(signature) }
     end
 
     # A row that names no signature cannot be asked about, so no status can

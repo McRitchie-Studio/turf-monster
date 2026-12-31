@@ -139,13 +139,41 @@ class CdpRampTransaction < ApplicationRecord
   # wire was built). It is written in the same statement as the signature it
   # belongs to, nil included, so a ceiling never outlives its wire. A nil is
   # filled in by the first verdict read (#record_send_ceiling!).
+  #
+  # THE CLAIM IS ONE CONDITIONAL UPDATE (#send_state_update!): it wins only
+  # while the ROW, not this object, is still cdp_created.
+  # Two jobs that both loaded the row as cdp_created both build a wire; one
+  # claim wins and the other answers false, so its wire is never broadcast.
   def mark_sending!(signature, last_valid_block_height: nil)
     return false if signature.blank?
     return true if sending? && sent_signature == signature
     return false unless cdp_created?
-    update!(status: :sending, sent_signature: signature, broadcast_at: Time.current,
-            last_valid_block_height: last_valid_block_height)
+
+    send_state_update!({ status: "cdp_created" },
+                       status: "sending", sent_signature: signature, broadcast_at: Time.current,
+                       last_valid_block_height: last_valid_block_height)
   end
+
+  # EVERY WRITE THAT MOVES A SEND IS CONDITIONAL ON THE ROW IT WAS JUDGED ON.
+  #
+  # The callers of the transitions here read the chain between loading the
+  # row and acting, sometimes three times (the status, the finalized block
+  # height, the status again). A guard on this object's own attributes then
+  # says only what the row was when it was loaded. `update!` on top of it
+  # writes whatever a rival run did in between out of existence: a run that
+  # proved signature A dead wiped signature B, which a rival had just sent,
+  # and queued a third transfer while B could still land.
+  #
+  # So the write names the state it expects in its WHERE clause and reports
+  # whether it won. On a win this object takes the new values; on a loss it
+  # is reloaded, so the caller sees the row as it now is. No validation or
+  # callback runs: the model has none on update.
+  def send_state_update!(expected, **attrs)
+    won = self.class.where(id: id).where(expected).update_all(attrs.merge(updated_at: Time.current)) == 1
+    reload
+    won
+  end
+  private :send_state_update!
 
   # OnchainSendVerdict: give the outstanding send a ceiling it did not get at
   # its claim. Guarded on the signature, so it can only attach to that wire.
@@ -165,13 +193,18 @@ class CdpRampTransaction < ApplicationRecord
   # client-reported + server-verified Phantom send (from :cdp_created — the
   # client broadcast, so there is no local :sending step). Refuses to
   # overwrite a DIFFERENT already-recorded signature.
+  #
+  # Conditional on the status and the signature this object holds
+  # (#send_state_update!): a landing proved for one signature is never
+  # recorded on a row that has since moved to another.
   def mark_sent!(signature = nil)
     return true if sent? && (signature.blank? || sent_signature == signature)
     return false unless cdp_created? || sending?
     return false if signature.present? && sent_signature.present? && sent_signature != signature
-    attrs = { status: :sent }
+
+    attrs = { status: "sent" }
     attrs[:sent_signature] = signature if signature.present?
-    update!(attrs)
+    send_state_update!({ status: status, sent_signature: sent_signature }, **attrs)
   end
 
   # THE FOUR-WAY VERDICT on a recorded send (:landed / :failed / :never_landed
@@ -189,9 +222,18 @@ class CdpRampTransaction < ApplicationRecord
   # signature never appearing). Clears the dead signature, its broadcast_at
   # anchor AND its block-height ceiling so a fresh, fully re-guarded attempt
   # can build a new transaction with its own.
-  def reset_failed_send!
-    return false unless sending?
-    update!(status: :cdp_created, sent_signature: nil, broadcast_at: nil, last_valid_block_height: nil)
+  #
+  # `signature` is THE ONE THE CALLER PROVED DEAD, read before its chain
+  # reads. The rewind is one conditional UPDATE on status sending AND that
+  # signature (#send_state_update!, as PendingTransaction#rewind_broadcast!
+  # is), and answers whether it won. A caller queues or builds the next
+  # attempt ONLY on true: false means the row moved on while the chain was
+  # being read, and the send it now names was never judged.
+  def reset_failed_send!(signature = sent_signature)
+    return false if signature.blank?
+
+    send_state_update!({ status: "sending", sent_signature: signature },
+                       status: "cdp_created", sent_signature: nil, broadcast_at: nil, last_valid_block_height: nil)
   end
 
   # ── THE FAILED-SEND CAP (cap-cashout-failed-send-rearms) ─────────────────
@@ -234,17 +276,22 @@ class CdpRampTransaction < ApplicationRecord
   #
   # `>=`, not `==`: a row counted past the cap (the constant lowered while the
   # row was live) must still end, not re-arm forever.
-  def rearm_after_failed_send!
+  #
+  # `signature` is the one the caller proved failed. Both writes are
+  # conditional on status sending, that signature AND the count this object
+  # holds (#send_state_update!), so one failed landing is counted once and
+  # never against a send that was not judged. A lost write answers false.
+  def rearm_after_failed_send!(signature = sent_signature)
     return false unless sending?
+    return false if signature.blank?
 
+    expected = { status: "sending", sent_signature: signature, failed_send_count: failed_send_count }
     count = failed_send_count + 1
     if count >= MAX_FAILED_SENDS
-      update!(status: :failed, failed_send_count: count)
-      :exhausted
+      send_state_update!(expected, status: "failed", failed_send_count: count) && :exhausted
     else
-      update!(status: :cdp_created, sent_signature: nil, broadcast_at: nil, last_valid_block_height: nil,
-              failed_send_count: count)
-      :rearmed
+      send_state_update!(expected, status: "cdp_created", sent_signature: nil, broadcast_at: nil,
+                                   last_valid_block_height: nil, failed_send_count: count) && :rearmed
     end
   end
 

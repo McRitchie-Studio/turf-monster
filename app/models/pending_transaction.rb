@@ -238,12 +238,22 @@ class PendingTransaction < ApplicationRecord
   # (and the status read that follows shows the landing) or another
   # transaction did (and this wire can never land). An account that cannot be
   # read, or is not initialized, proves nothing.
+  #
+  # NOR DOES AN ACCOUNT THE SYSTEM PROGRAM DOES NOT OWN. Only the System
+  # Program writes a nonce account, so only an account it owns is one. Bytes
+  # at that address under any other owner are somebody else's layout, and a
+  # "different nonce" parsed out of them would be a death proof made of
+  # arbitrary data. A reply that names no owner is refused the same way: a
+  # rewind needs the proof, and the lack of one only waits.
   def send_expiry_proof(client)
     nonce = send_nonce
     return super unless nonce
     return {} if nonce[:account].blank? || nonce[:value].blank?
 
-    data = client.get_account_info(nonce[:account], commitment: OnchainSendVerdict::DEATH_COMMITMENT)&.dig("value", "data", 0)
+    value = client.get_account_info(nonce[:account], commitment: OnchainSendVerdict::DEATH_COMMITMENT)&.dig("value")
+    return {} unless value.is_a?(Hash) && value["owner"] == Solana::ConsoleNonce::SYSTEM_PROGRAM_B58
+
+    data = value.dig("data", 0)
     return {} if data.blank?
 
     account = Solana::NonceAccount.parse(Base64.decode64(data).b)
@@ -308,29 +318,40 @@ class PendingTransaction < ApplicationRecord
   #   :rewind_held     — the account is absent, reads anything else, or could
   #                      not be read. NOTHING CHANGES.
   #
-  # Returns the verdict so the caller can tell the operator what it did.
+  # Returns the verdict so the caller can tell the operator what it did. The
+  # status that verdict was judged on is #broadcast_judgment afterwards: a
+  # caller that goes on to act on what the chain said reads it from there,
+  # never from the status it passed in, which the second read may have
+  # superseded.
+  attr_reader :broadcast_judgment
+
   def reconcile_broadcast!(status, now: Time.current, vault: nil, nonce_advanced: false)
-    verdict =
+    # The signature is read ONCE, before any chain read, and every act below
+    # names it: the rewind is conditional on the row still holding it.
+    signature = tx_signature
+    judged =
       if nonce_advanced || status
-        send_verdict(status, nonce_advanced: nonce_advanced, now: now)
+        OnchainSendVerdict::Judgment.new(send_verdict(status, nonce_advanced: nonce_advanced, now: now), status)
       else
         vault ||= Solana::Vault.new
-        signature = tx_signature
-        chain_send_verdict(status, client: vault.client, now: now) do
+        judge_send(status, client: vault.client, now: now) do
           vault.client.confirm_transaction(signature).dig("value", 0)
         end
       end
+    @broadcast_judgment = judged
+    verdict = judged.verdict
     return verdict unless %i[failed never_landed].include?(verdict)
 
     held = settle_rewind_hold(vault)
     return held if held
 
-    signature = tx_signature
     case verdict
     when :failed
+      # The error is the judged status's own. The verdict can come from the
+      # SECOND read, with the caller's `status` nil (OnchainSendVerdict::Judgment).
       Rails.logger.warn("[treasury][reconcile] #{slug} tx failed on chain " \
-                        "err=#{status['err'].inspect} sig=#{signature} — rewound for a rebuild")
-      note_settlement_failure!(self.class.settle_failed_message(signature, status["err"])) if rewind_broadcast!(signature)
+                        "err=#{judged.err.inspect} sig=#{signature} — rewound for a rebuild")
+      note_settlement_failure!(self.class.settle_failed_message(signature, judged.err)) if rewind_broadcast!(signature)
     when :never_landed
       Rails.logger.warn("[treasury][reconcile] #{slug} sig=#{signature} never landed " \
                         "(blockhash window lapsed) — rewound for a rebuild")

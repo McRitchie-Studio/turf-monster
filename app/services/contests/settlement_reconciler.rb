@@ -69,7 +69,9 @@ module Contests
       when :landed then settle(signature)
       when :failed then result(:failed, @contest.reload.settlement_error)
       when :never_landed then result(:expired, @contest.reload.settlement_error)
-      when :contest_settled then settle_from_account(signature, status)
+      # The status the verdict was JUDGED on, which is the second read when
+      # the first was absent (PendingTransaction#broadcast_judgment).
+      when :contest_settled then settle_from_account(signature, @tx.broadcast_judgment&.status)
       when :rewind_held then result(:held, "the contest account does not read Open, Locked or Settled at finalized")
       else result(:pending)
       end

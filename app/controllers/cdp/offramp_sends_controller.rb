@@ -155,7 +155,9 @@ module Cdp
         # finalized block height, then the status a second time
         # (OnchainSendVerdict#chain_send_verdict). The first hold below acts on
         # it only if the row still names the signature it was read for.
-        probed_verdict = probed_signature.present? ? recorded_send_verdict(probed_signature, probed_status) : nil
+        # It comes back with the status it was judged on (the second read's,
+        # when the first was absent), so nothing below reads a stale one.
+        probed = probed_signature.present? ? recorded_send_judgment(probed_signature, probed_status) : nil
         # A ceiling on the block height the wire being cosigned can land in.
         # Its blockhash was fetched at #prepare, before this read. Nil when the
         # height cannot be read: the claim records none, the first verdict read
@@ -184,7 +186,7 @@ module Cdp
             # stale probe.
             outcome = :in_flight
           else
-            case rearm_verdict(probed_verdict, probed_status)
+            case rearm_verdict(probed, probed_signature)
             when :already_sent           then outcome = :already_sent
             when :in_flight              then outcome = :in_flight
             when :failed_sends_exhausted then outcome = :failed_sends_exhausted
@@ -491,10 +493,10 @@ module Cdp
     # The verdict on a recorded send, given the status just read for it. One
     # call for #prepare and #cosign, so the two doors cannot read the chain two
     # ways. When the status is absent this reads the finalized block height and
-    # then the status again (OnchainSendVerdict#chain_send_verdict); a failure
-    # of either is :ambiguous.
-    def recorded_send_verdict(signature, status)
-      @ramp.chain_send_verdict(status, client: Solana::Config.client) { recorded_send_status(signature) }
+    # then the status again (OnchainSendVerdict#judge_send); a failure of
+    # either is :ambiguous. The answer carries the status it was judged on.
+    def recorded_send_judgment(signature, status)
+      @ramp.judge_send(status, client: Solana::Config.client) { recorded_send_status(signature) }
     end
 
     # May #prepare build another wire for this row? Nil when it may; otherwise
@@ -522,7 +524,7 @@ module Cdp
       # #rearm_verdict proceeds for a claim with no signature; so does this.
       return nil if signature.blank?
 
-      case recorded_send_verdict(signature, recorded_send_status(signature))
+      case recorded_send_judgment(signature, recorded_send_status(signature)).verdict
       when :failed, :never_landed
         nil
       when :landed
@@ -558,26 +560,30 @@ module Cdp
     # and only the chain's block height tells them apart. An error seen at
     # `processed` is :ambiguous too: it can be dropped with its fork.
     #
-    # `verdict` was read by #cosign BEFORE the lock (#recorded_send_verdict),
-    # for the signature the row still names; `status` is the read it came
-    # from, kept for the log. Nothing is read here: no RPC under the lock.
-    def rearm_verdict(verdict, status)
+    # `judged` was read by #cosign BEFORE the lock (#recorded_send_judgment)
+    # for `signature`, which the row still names (the caller checked under the
+    # lock). It carries the status it was judged on: the error logged below is
+    # that status's, never the first read's, which is nil when the failure
+    # showed only on the second read. Nothing is read here: no RPC under the
+    # lock. Both rewinds are conditional on `signature` and are acted on only
+    # when they won.
+    def rearm_verdict(judged, signature)
       return :proceed unless @ramp.sending?
       return :proceed if @ramp.sent_signature.blank?
 
-      case verdict
+      case judged&.verdict
       when :landed
         :already_sent
       when :failed
         # Verified-dead AND house-paid: the wire executed, failed, and charged
         # its fee payer. Counted — see CdpRampTransaction#rearm_after_failed_send!.
-        dead_signature = @ramp.sent_signature
-        verdict = @ramp.rearm_after_failed_send!
+        dead_signature = signature
+        verdict = @ramp.rearm_after_failed_send!(signature)
         # Anything but the two recorded verdicts means the count was not
         # written, so refuse rather than cosign an uncounted attempt.
         return :in_flight unless %i[rearmed exhausted].include?(verdict)
 
-        @failed_send_landing = { verdict: verdict, signature: dead_signature, err: status["err"],
+        @failed_send_landing = { verdict: verdict, signature: dead_signature, err: judged.err,
                                  count: @ramp.failed_send_count }
         Rails.logger.warn("[cdp][cosign] #{@ramp.partner_user_ref} sig=#{dead_signature} failed on chain " \
                           "(failed send #{@ramp.failed_send_count} of #{CdpRampTransaction::MAX_FAILED_SENDS}) — " \
@@ -587,10 +593,9 @@ module Cdp
         # Verified-dead and never executed, so the house paid nothing: not
         # counted. reset_failed_send! clears the signature and its broadcast_at
         # anchor so a fresh, fully re-guarded attempt can be built.
-        Rails.logger.warn("[cdp][cosign] #{@ramp.partner_user_ref} sig=#{@ramp.sent_signature} " \
+        Rails.logger.warn("[cdp][cosign] #{@ramp.partner_user_ref} sig=#{signature} " \
                           "never landed — re-arming for a fresh cosign")
-        @ramp.reset_failed_send!
-        :proceed
+        @ramp.reset_failed_send!(signature) ? :proceed : :in_flight
       else
         :in_flight
       end

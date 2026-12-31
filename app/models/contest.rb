@@ -540,7 +540,7 @@ class Contest < ApplicationRecord
     update_columns(
       status:               "pending",
       onchain_contest_id:   Solana::Keypair.encode_base58(vault.contest_pda(slug).first),
-      onchain_tx_signature: signature,
+      onchain_tx_signature: signature, onchain_last_valid_block_height: nil, # the ceiling is the old wire's
       accepts_usdt:         true,
       updated_at:           Time.current
     )
