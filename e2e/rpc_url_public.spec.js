@@ -1,73 +1,48 @@
 const { test, expect } = require("@playwright/test");
+const { watchBrowserRpc } = require("./no_browser_rpc.js");
 
-// The BROWSER half of redact-helius-key-from-browser.
+// THE BROWSER HOLDS NO SOLANA RPC ENDPOINT.
 //
-// Six surfaces used to emit Solana::Config::RPC_URL — the SERVER's endpoint,
-// which carries a provider api-key on mainnet — straight into the response
-// body. They now emit Solana::Config.public_rpc_url. Two questions follow from
-// that change, and they belong to two different tiers:
+// This file used to assert the opposite: that `data-solana-rpc-url` was on the
+// body and that web3.js could build a Connection from it (the browser half of
+// redact-helius-key-from-browser). That value was credential-free, and on
+// mainnet it was useless: with SOLANA_PUBLIC_RPC_URL unset it resolved to the
+// public cluster endpoint, which answers 403 to any request carrying an Origin
+// header. Every flow that built a Connection on it failed for real users while
+// this spec, which only CONSTRUCTED the Connection and never sent through it,
+// stayed green.
 //
-//   1. "Does anything credentialed reach the DOM?" — answered in Ruby, at
-//      test/integration/rpc_credential_not_in_browser_test.rb, because only
-//      there can the server's constant be SWAPPED for a keyed value. The e2e
-//      stack pins SOLANA_RPC_URL to a credential-free black-hole loopback
-//      (see the playwright job in ci.yml), so asking it here would assert
-//      against a value that is clean whether or not the fix exists.
-//
-//   2. "Does the client RPC path still work off what the server now emits?" —
-//      acceptance criterion 2, and answerable ONLY in a browser. That is this
-//      file. It is not a markup assertion: it drives web3.js against the
-//      live dataset value.
-//
-// /proof-of-reserves used to be the second spec here: it printed the endpoint
-// as page text. It now reads on the server and hands the browser no endpoint;
-// e2e/proof_of_reserves.spec.js holds that page.
-//
-// The credential predicate is still asserted here as a standing tripwire. It
-// is cheap, and if the e2e stack is ever pointed at a keyed endpoint it turns
-// into a real one.
-
-// Mirror of Solana::Config.credentialed_rpc_url? (app/services/solana/config.rb).
-// Same three shapes, same fail-closed posture.
-function credentialed(rawUrl) {
-  if (!rawUrl) return false;
-  let url;
-  try {
-    url = new URL(rawUrl);
-  } catch (_) {
-    return true; // unparseable -> assume the worst, as the Ruby side does
-  }
-  if (url.username || url.password) return true;
-  if (url.search) return true;
-  return url.pathname
-    .split("/")
-    .some((segment) => segment.length >= 20 && /^[A-Za-z0-9_-]+$/.test(segment));
-}
-
+// The server relays and confirms now (turf-wallet-flows-server-broadcast), so
+// the invariant tightens: an endpoint that is never handed over cannot be
+// credentialed and cannot be the wrong one. The Ruby tier
+// (test/integration/no_browser_rpc_guard_test.rb) reads the source and the
+// rendered bytes. Only a browser can say what the page's scripts actually DO
+// once they run, which is this file.
 test.describe("browser-facing Solana RPC endpoint", () => {
-  // A markup assertion can see that data-solana-rpc-url has SOME value. It
-  // cannot see whether web3.js can build a Connection out of it — and a
-  // Connection that throws on construction breaks every Phantom flow on the
-  // site (entry, contest create, cosign, off-ramp) while every String test in
-  // the repo stays green. So: read the value through the live dataset API,
-  // hand it to the real web3.js the page loaded, and make the library confirm
-  // it round-trips.
-  test("the live page builds a web3.js Connection from data-solana-rpc-url", async ({ page }) => {
-    await page.goto("/contests");
+  test("a loaded page holds no RPC endpoint and makes no RPC request", async ({ page }) => {
+    const refused = await watchBrowserRpc(page);
 
-    const probe = await page.evaluate(() => {
-      const value = document.body.dataset.solanaRpcUrl;
-      try {
-        const connection = new window.solanaWeb3.Connection(value, "confirmed");
-        return { value, endpoint: connection.rpcEndpoint, error: null };
-      } catch (e) {
-        return { value, endpoint: null, error: String(e) };
-      }
-    });
+    for (const path of ["/contests", "/proof-of-reserves", "/auth/phantom/callback"]) {
+      await page.goto(path);
+      // Let the page's own boot work run: the navbar hydrate, the wallet
+      // watcher, the callback's journal check.
+      await page.waitForLoadState("networkidle");
 
-    expect(probe.error).toBeNull();
-    expect(probe.value, "the layout emitted no RPC URL — every client TX flow needs one").toBeTruthy();
-    expect(probe.endpoint, "web3.js did not accept the emitted endpoint").toBe(probe.value);
-    expect(credentialed(probe.value), `credentialed RPC URL reached the browser`).toBe(false);
+      const held = await page.evaluate(() => ({
+        attribute: document.body.dataset.solanaRpcUrl ?? null,
+        anyRpcAttribute: !!document.querySelector("[data-rpc-url], [data-solana-rpc-url]"),
+        poll: typeof window.pollConfirmation,
+        markup: /api\.(mainnet-beta|devnet|testnet)\.solana\.com/.test(document.body.outerHTML),
+      }));
+
+      expect(held, `${path} hands the browser an RPC endpoint`).toEqual({
+        attribute: null,
+        anyRpcAttribute: false,
+        poll: "undefined",
+        markup: false,
+      });
+    }
+
+    expect(refused, "a page made a Solana RPC request from the browser").toEqual([]);
   });
 });
