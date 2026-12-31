@@ -414,4 +414,46 @@ class Admin::OperatorRelayEndpointsTest < ActionDispatch::IntegrationTest
       assert_no_match(/rpc_url|solana\.com|helius/, response.body)
     end
   end
+
+  # ── where the operator's page may connect ───────────────────────────────
+
+  def connect_src(header)
+    header.to_s.split(";").map(&:strip).find { |directive| directive.start_with?("connect-src ") }.to_s.split(" ").drop(1)
+  end
+
+  test "the two vault pages ENFORCE a connect-src that names its hosts, in every environment" do
+    log_in_as @admin
+    state = { pda: "vault-pda", threshold: 2, signers: Solana::Config::MULTISIG_SIGNERS, paused: false,
+              usdc_mint: Solana::Config::USDC_MINT, usdt_mint: Solana::Config::USDT_MINT,
+              vault_usdc: "11111111111111111111111111111111", vault_usdt: "11111111111111111111111111111111",
+              treasury_authority: "11111111111111111111111111111111", accepted_currencies: [] }
+    vault = FakeVault.new
+    vault.define_singleton_method(:read_vault_state) { |**| state }
+
+    Solana::Vault.stub :new, vault do
+      [admin_vault_state_path, admin_vault_init_path].each do |path|
+        get path
+        assert_response :success
+
+        enforced = response.headers["Content-Security-Policy"]
+        assert enforced, "#{path}: the policy is report-only, so the browser blocks nothing"
+        [enforced, response.headers["Content-Security-Policy-Report-Only"]].each do |header|
+          sources = connect_src(header)
+          assert_includes sources, "'self'", path
+          assert_not_includes sources, "https:", "#{path}: any https host is back, which admits every RPC provider"
+          assert_not_includes sources, "wss:", path
+          assert_empty sources.grep(/solana|helius|rpc/i), "#{path}: an RPC host is named"
+          assert_empty sources.reject { |s| s == "'self'" || s.start_with?("https://*.") }, path
+        end
+      end
+    end
+  end
+
+  test "a page that is not the operator's keeps the app-wide connect-src" do
+    log_in_as @admin
+    get root_path
+
+    assert_nil response.headers["Content-Security-Policy"], "the app policy is report-only outside production"
+    assert_includes connect_src(response.headers["Content-Security-Policy-Report-Only"]), "https:"
+  end
 end

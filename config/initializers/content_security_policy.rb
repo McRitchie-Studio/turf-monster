@@ -86,7 +86,7 @@ Rails.application.configure do
     policy.object_src  :none
     policy.script_src  :self, *RemoteScriptSources.for(paypal: paypal_provider), :unsafe_inline, :unsafe_eval
     policy.style_src   :self, :https, :unsafe_inline
-    policy.connect_src :self, :https, :wss   # XHR + Solana RPC + websockets
+    policy.connect_src :self, :https, :wss   # XHR + websockets + third-party SDKs. NO Solana RPC: no page calls one. The operator vault pages name their hosts (Admin::OperatorRelayActions).
     policy.worker_src  :self, :blob          # canvas-confetti + LogRocket spawn Web Workers from blob: URLs (default_src has no blob → blocked in prod)
     policy.frame_src(*frame_sources)
     # Clickjacking protection: nothing here may be framed. ONE deliberate

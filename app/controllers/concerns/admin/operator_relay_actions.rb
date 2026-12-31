@@ -24,6 +24,35 @@ module Admin
     RELAY_LIMIT = 10   # a minute, per admin. A brake pulled ten times a minute is not a brake.
     STATUS_LIMIT = 60  # a minute, per admin. The page reads every two seconds.
 
+    # WHERE THE OPERATOR'S PAGE MAY CONNECT: this app, and the session
+    # recorder. The app-wide policy says `connect-src 'self' https: wss:`,
+    # which a page that sent its own transactions to an RPC provider needed.
+    # These two pages make no such call now, so theirs names its hosts, and it
+    # is ENFORCED in every environment (the app-wide policy is report-only
+    # outside production), so e2e/admin_vault_server_broadcast.spec.js runs
+    # the whole pause under it.
+    #
+    # What it buys: script injected into the page that holds the brake cannot
+    # send what it reads to a host of its choosing, and a change that puts an
+    # RPC call back in this page is blocked by the browser, in development.
+    #
+    # LogRocket's hosts are its published connect-src list
+    # (docs.logrocket.com, "Content Security Policy"). The recorder loads only
+    # in signed-in production. A host missing here costs a session replay of
+    # this page; it cannot stop the pause, which talks only to 'self'.
+    LOGROCKET_CONNECT_SOURCES = %w[
+      https://*.logrocket.io https://*.lr-ingest.io https://*.logrocket.com https://*.lr-in.com
+      https://*.lr-in-prod.com https://*.lr-ed.com https://*.lr-hv-art.com https://*.ingest-lr.com
+      https://*.lr-intake.com https://*.intake-lr.com https://*.logr-in.com
+    ].freeze
+
+    included do
+      content_security_policy(only: :show) do |policy|
+        policy.connect_src :self, *LOGROCKET_CONNECT_SOURCES
+      end
+      content_security_policy_report_only false, only: :show
+    end
+
     def relay
       return render_operator_relay_throttled if operator_relay_throttled?("operator_relay", RELAY_LIMIT)
 
