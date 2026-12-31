@@ -31,9 +31,12 @@
 module CacheFailsafe
   KEY = :cache_failsafe
 
+  GUARD_LOCK = Mutex.new
+
   def self.during
     previous = Thread.current[KEY]
     Thread.current[KEY] = true
+    guard!(Rails.cache)
     yield
   ensure
     Thread.current[KEY] = previous
@@ -41,6 +44,22 @@ module CacheFailsafe
 
   def self.active?
     Thread.current[KEY] == true
+  end
+
+  # Put the guard IN FRONT of this store object's own methods. The prepend
+  # over ActiveSupport::Cache::Store (config/initializers/cache_failsafe.rb)
+  # sits behind a store class that defines `read` or `fetch` itself, and such
+  # a store would raise straight past it. A module prepended to the object's
+  # singleton class is first in line whatever its class defines. Once per
+  # store object; inert outside `during`, like the other.
+  def self.guard!(store)
+    return if store.nil? || store.singleton_class.include?(Front)
+
+    GUARD_LOCK.synchronize do
+      store.singleton_class.prepend(Front) unless store.singleton_class.include?(Front)
+    end
+  rescue StandardError => e
+    Rails.logger.warn("[cache] could not guard #{store.class}: #{e.class}")
   end
 
   def self.unavailable(operation, error)
@@ -122,4 +141,9 @@ module CacheFailsafe
       end
     end
   end
+
+  # The same guard as its own module, for CacheFailsafe.guard!: a store object
+  # already has Store among its ancestors, so only a second module can be put
+  # in front of its class.
+  Front = Store.dup
 end

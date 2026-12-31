@@ -1428,7 +1428,10 @@ open pauses within the budgets above.
 
 **The cache store may be down.** Every action of the two pages runs inside
 `CacheFailsafe.during` (`lib/cache_failsafe.rb`): a store operation that
-raises is a miss, a `fetch` runs its block, a write or delete answers false.
+raises is a miss, a `fetch` runs its block, a write or delete answers false
+(the guard is prepended over `ActiveSupport::Cache::Store`, and in front of
+the live `Rails.cache` object, so a store class that defines `read` itself is
+covered too).
 That covers the navbar's reads, the engine's theme tag in the layout and the
 `Rails.cache.delete` in each confirm step, which used to turn a verified
 transaction into a 422. Production's Redis store swallows its own errors, so

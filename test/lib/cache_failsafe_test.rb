@@ -13,7 +13,33 @@ class CacheFailsafeTest < ActiveSupport::TestCase
     end
   end
 
+  # A store class that defines the public operations itself, so the guard
+  # prepended over ActiveSupport::Cache::Store sits BEHIND them.
+  class LoudStore < ActiveSupport::Cache::Store
+    %i[read write delete exist? fetch].each do |name|
+      define_method(name) { |*, **, &_block| raise DeadCacheStore::Down, "the cache store is down (#{name})" }
+    end
+  end
+
   setup { @dead = DeadCacheStore.new }
+
+  test "a store whose class defines read and fetch itself is guarded too, once it is Rails.cache" do
+    loud = LoudStore.new
+    Rails.stub :cache, loud do
+      assert_raises(DeadCacheStore::Down) { Rails.cache.read("k") }
+      CacheFailsafe.during do
+        assert_nil Rails.cache.read("k")
+        assert_equal false, Rails.cache.write("k", 1)
+        assert_equal false, Rails.cache.delete("k")
+        assert_equal false, Rails.cache.exist?("k")
+        assert_equal 7, Rails.cache.fetch("k") { 7 }
+      end
+      # Guarded once, and inert again outside the block.
+      assert_raises(DeadCacheStore::Down) { Rails.cache.read("k") }
+      CacheFailsafe.during { assert_nil Rails.cache.read("k") }
+      assert_equal 1, loud.singleton_class.ancestors.count(CacheFailsafe::Front)
+    end
+  end
 
   test "CONTROL: outside the failsafe a dead store raises on every operation" do
     assert_raises(DeadCacheStore::Down) { @dead.read("k") }
