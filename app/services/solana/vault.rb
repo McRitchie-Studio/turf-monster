@@ -2846,7 +2846,12 @@ module Solana
       info = client.get_account_info(pda_base58, commitment: commitment)
       return nil unless info&.dig("value")
 
-      data = Base64.decode64(info["value"]["data"][0])
+      self.class.decode_contest(Base64.decode64(info["value"]["data"][0]), pda_base58)
+    end
+
+    # Decodes one Contest account's bytes (the layout above). Shared by
+    # #read_contest and Solana::ReserveReader, which reads many in one call.
+    def self.decode_contest(data, pda_base58)
       offset = 8 # skip Anchor discriminator
 
       _contest_id,        offset = Borsh.decode_pubkey(data, offset)
@@ -2905,6 +2910,7 @@ module Solana
         conclusion_timestamp:  conclusion_ts,
         concludes_at:          (conclusion_ts.zero? ? nil : Time.at(conclusion_ts).utc),
         payout_amounts:        payout_amounts.map { |a| Config.base_units_to_dollars(a) },
+        payout_base_units:     payout_amounts,
         # Back-compat keys (v0.15.1 shape). USDC-only world had a single
         # entry_fee scalar — surface slot 0 (USDC) here so existing callers
         # don't need to learn about the array yet.
