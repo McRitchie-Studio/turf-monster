@@ -18,7 +18,7 @@ require "test_helper"
 #   1. THE GATE. It must be unreachable outside development. There are two
 #      layers — config/routes.rb draws the pair under
 #      `if Rails.env.development? || Rails.env.test?`, and
-#      TestController#require_dev_walkthrough repeats the condition at request
+#      TestController#require_test_or_development repeats the condition at request
 #      time. Only the SECOND is observable from here: a route that was not drawn
 #      leaves nothing to assert against, and this process cannot boot a
 #      production route set to check. So these tests pin the request-time gate,

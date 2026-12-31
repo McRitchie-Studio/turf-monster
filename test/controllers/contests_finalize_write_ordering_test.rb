@@ -141,6 +141,42 @@ class ContestsFinalizeWriteOrderingTest < ActionDispatch::IntegrationTest
   end
 
   # ───────────────────────────────────────────────────────────────────────────
+  # THE STAMP REFUSES A ROW THAT IS GONE, SO NOTHING IS SENT FOR IT.
+  #
+  # Contests::PendingReconciler deletes a pending row with no signature once it
+  # is ten minutes old. A finalize stalled that long between its save and its
+  # send used to stamp with `update!`, which matches no row, raises nothing,
+  # and lets the send go: the creator's prize pool in the vault and no row.
+  # The vault here deletes the row at the last moment before the stamp, as the
+  # sweep would, and records whether the bytes left after it.
+  # ───────────────────────────────────────────────────────────────────────────
+  class RowSweptBeforeSendVault < FakeVault
+    attr_reader :sent_after_stamp
+    attr_writer :watch_slug
+
+    def cosign_and_broadcast_create_contest(_signed_wire_base64, expectation: nil, before_send: nil)
+      Contest.where(slug: @watch_slug).delete_all
+      before_send.call("swept-row-create-sig")
+      @sent_after_stamp = true
+      "swept-row-create-sig"
+    end
+  end
+
+  test "finalize sends nothing when its pending row was deleted before the stamp" do
+    log_in_as(admin_phantom)
+    create_json = run_create(slug: "order-swept", name: "Order Swept")
+    vault = RowSweptBeforeSendVault.new
+    vault.watch_slug = "order-swept"
+
+    run_finalize(create_json, vault)
+
+    assert_not vault.sent_after_stamp, "the create was sent for a row that no longer exists"
+    assert_equal false, response.parsed_body["success"]
+    assert_match(/expired before it was sent, so nothing was sent/, response.body)
+    assert_nil Contest.find_by(slug: "order-swept")
+  end
+
+  # ───────────────────────────────────────────────────────────────────────────
   # THE NAVBAR BALANCE IS PART OF THE SAME ORDERING INVARIANT.
   #
   # The pill is served cache-first on a 60s TTL, so the instant the broadcast

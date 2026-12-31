@@ -469,7 +469,7 @@ class ContestsController < ApplicationController
     tx_signature = vault.cosign_and_broadcast_create_contest(
       params[:signed_tx],
       expectation: expectation,
-      before_send: ->(signature) { contest.update!(onchain_tx_signature: signature) }
+      before_send: ->(signature) { stamp_create_signature!(contest, signature) }
     )
 
     # STEP 3b — the creator's navbar balance is now WRONG, so drop it here,
@@ -2255,6 +2255,8 @@ class ContestsController < ApplicationController
   # returns early on the same test), but redundancy is not a reason to leave the
   # intent implicit: this row opts out ON PURPOSE, and says so.
   # Pinned by test/controllers/contests_finalize_write_ordering_test.rb.
+  #
+  # (#stamp_create_signature! below is the write-ahead row's second half.)
   def build_pending_contest(payload, derived_pda_b58)
     Contest.new(
       name:                       payload[:name],
@@ -2293,6 +2295,29 @@ class ContestsController < ApplicationController
       # alongside slot 0.
       accepts_usdt:               true
     ).tap { |c| c.skip_onchain_callback = true }
+  end
+
+  # #finalize's write-ahead stamp, run just before the bytes leave. It raises,
+  # and so nothing is sent, when the row is no longer there to stamp.
+  #
+  # WHY A LOCK AND NOT A BARE `update!`. `update!` on a record whose row has
+  # been deleted is an UPDATE that matches nothing, and ActiveRecord does not
+  # raise on that: the stamp "succeeded" and the creator's prize pool was sent
+  # for a contest with no row. Contests::PendingReconciler deletes a pending
+  # row with no signature once it is ten minutes old, so a finalize stalled
+  # that long between its save and this line could meet exactly that. The
+  # reviewers judged it out of practical reach; it is closed here because the
+  # cost is one row lock.
+  #
+  # `with_lock` reads the row again FOR UPDATE and raises RecordNotFound when
+  # it is gone. The reconciler's delete takes the same lock and re-checks the
+  # signature under it, so the two cannot cross: this stamp lands first and
+  # the delete sees it, or the delete lands first and this raises.
+  def stamp_create_signature!(contest, signature)
+    contest.with_lock { contest.update!(onchain_tx_signature: signature) }
+  rescue ActiveRecord::RecordNotFound
+    raise "This contest request expired before it was sent, so nothing was sent and no funds moved. " \
+          "Start the contest again."
   end
 
   # Step 6 of #finalize. A banner is cosmetic; the contest it hangs on is money.

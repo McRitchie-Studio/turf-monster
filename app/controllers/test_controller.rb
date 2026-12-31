@@ -3,10 +3,11 @@
 # `unless Rails.env.production?`, so this controller is reachable in dev
 # (Playwright boots against the dev server) and unreachable in production.
 #
-# THE WALKTHROUGH PAIR IS GUARDED MORE NARROWLY than the rest of this file —
-# dev/test only, at both the route and the request. `unless production?` admits
-# every other RAILS_ENV, a staging or review-app dyno included; see the gate
-# note above QUEST_WALK_RUNGS, and #grant_web3_wallet for the same warning.
+# EVERY ACTION IS REFUSED AT THE REQUEST outside test and development
+# (#require_test_or_development, one before_action). `unless production?`
+# admits every other RAILS_ENV, a staging or review-app dyno included. The
+# walkthrough pair is narrower at the route too; see the gate note above
+# QUEST_WALK_RUNGS, and #grant_web3_wallet for the same warning.
 class TestController < ApplicationController
   # Namespaced so #set_pending_signatures only ever clears its own rows.
   E2E_SIGNATURE_TX_TYPE = "e2e_signature_probe".freeze
@@ -14,11 +15,21 @@ class TestController < ApplicationController
   skip_before_action :require_authentication
   skip_before_action :verify_authenticity_token
 
-  # The walkthrough is the only pair of actions in this file a PERSON drives, and
-  # the only pair that rewrites a real user's state from a browser. See the long
-  # gate note above QUEST_WALK_RUNGS: routes.rb draws them dev/test-only, and
-  # this repeats the condition where a request can actually be refused.
-  before_action :require_dev_walkthrough, only: %i[quest_walk set_quest_walk]
+  # THE ONE REQUEST GUARD, FOR EVERY ACTION IN THIS FILE. No `only:` and no
+  # `except:`, and it is prepended so it runs before anything the application
+  # controller does: an action added below is guarded by being here.
+  #
+  # Most routes to this controller are drawn `unless Rails.env.production?`.
+  # That admits every other RAILS_ENV, a staging or review-app dyno included,
+  # and these actions take no sign-in while they reseed the database, seat
+  # wallets, mint links and replace the chain client. A route is drawn once at
+  # boot; this is where a request can actually be refused.
+  #
+  # It replaces the same check written into twelve of the actions and missing
+  # from the rest (reseed, seed_contests, set_username and the others relied
+  # on the route alone). test/controllers/test_controller_env_guard_test.rb
+  # asks every drawn route.
+  prepend_before_action :require_test_or_development
 
   # Fast inter-spec reset. Playwright spec files call this in test.beforeAll
   # to drop the most common cross-spec pollution sources without re-running
@@ -418,7 +429,6 @@ class TestController < ApplicationController
   # It installs a live cache store, as #warm_entry_tokens does and for the same
   # reason; #reseed restores the configured one.
   def stage_reserves
-    return head :forbidden unless Rails.env.test? || Rails.env.development?
 
     require Rails.root.join("test/support/reserve_fixtures").to_s
     Rails.cache = ActiveSupport::Cache::MemoryStore.new if Rails.cache.is_a?(ActiveSupport::Cache::NullStore)
@@ -511,7 +521,6 @@ class TestController < ApplicationController
   # review-app dyno, and this action replaces the chain client and seats
   # wallets in the signer list for the whole process, with no sign-in.
   def stage_operator_chain
-    return head :forbidden unless Rails.env.test? || Rails.env.development?
 
     require Rails.root.join("test/support/relay_stub_client").to_s
     self.class.unstage_operator_chain!
@@ -551,7 +560,6 @@ class TestController < ApplicationController
   # wire the SERVER sent, and how often it simulated and read a status.
   # #retune_operator_chain changes the staged answers and keeps this record.
   def operator_chain_calls
-    return head :forbidden unless Rails.env.test? || Rails.env.development?
 
     staged = self.class.staged_operator_chain
     return render json: { staged: false } unless staged
@@ -564,7 +572,6 @@ class TestController < ApplicationController
   # Change what the staged chain answers WITHOUT replacing it, so a spec can
   # watch one transaction go from unconfirmed to its final state.
   def retune_operator_chain
-    return head :forbidden unless Rails.env.test? || Rails.env.development?
 
     staged = self.class.staged_operator_chain
     return render json: { error: "no staged chain" }, status: :unprocessable_entity unless staged
@@ -791,7 +798,6 @@ class TestController < ApplicationController
   # guard only blocks production; never let a staging / review-app dyno
   # (RAILS_ENV != production) serve it.
   def grant_web3_wallet
-    return head :forbidden unless Rails.env.test? || Rails.env.development?
 
     email = params[:email].to_s.strip.downcase
     return render json: { error: "email required" }, status: :unprocessable_entity if email.blank?
@@ -823,7 +829,6 @@ class TestController < ApplicationController
   # blocks production, so we additionally hard-gate to test/development here:
   # never let a staging / review-app dyno (RAILS_ENV != production) serve it.
   def magic_link_token
-    return head :forbidden unless Rails.env.test? || Rails.env.development?
 
     contest = Contest.find_by(slug: params[:contest].presence)
     # A spec may name where the link lands (the claim-mode confirmation), under
@@ -847,7 +852,6 @@ class TestController < ApplicationController
   # path produced; an endpoint that built its own would let the two drift and the
   # e2e would certify a fiction.
   def entry_gift_link
-    return head :forbidden unless Rails.env.test? || Rails.env.development?
 
     gift = EntryGift.where(recipient_email: params[:email].to_s.strip.downcase)
                     .order(:created_at).last
@@ -911,7 +915,7 @@ class TestController < ApplicationController
   #      included, which #grant_web3_wallet already warns about in its own
   #      comment. These actions rewrite a real user's quest columns and mint a
   #      wallet key, so they get the narrower guard.
-  #   2. #require_dev_walkthrough repeats the same condition at REQUEST time.
+  #   2. #require_test_or_development repeats the same condition at REQUEST time.
   #
   # Layer 1 is invisible at runtime — a route that was not drawn leaves nothing
   # to assert on, and a mis-merge that moved these lines into the broader block
@@ -1005,8 +1009,8 @@ class TestController < ApplicationController
 
   private
 
-  def require_dev_walkthrough
-    return if Rails.env.development? || Rails.env.test?
+  def require_test_or_development
+    return if Rails.env.test? || Rails.env.development?
 
     head :forbidden
   end
@@ -1082,7 +1086,6 @@ class TestController < ApplicationController
   # The warm navbar path: a figure in the cache the render reads, as production has for 60 seconds.
   # The same store swap as #warm_entry_tokens, undone by #reseed.
   def warm_balance
-    return head :forbidden unless Rails.env.test? || Rails.env.development?
     return render json: { error: "not logged in" }, status: :unauthorized unless current_user
 
     Rails.cache = ActiveSupport::Cache::MemoryStore.new unless Rails.cache.is_a?(ActiveSupport::Cache::MemoryStore)
@@ -1094,7 +1097,6 @@ class TestController < ApplicationController
   # The key export page's address, as the email carries it, for the signed-in test user. It skips
   # the email, so it carries the same hard-gate as #magic_link_token.
   def wallet_export_link
-    return head :forbidden unless Rails.env.test? || Rails.env.development?
     return render json: { error: "not logged in" }, status: :unauthorized unless current_user
 
     current_user.update!(export_initiated_at: Time.current)
@@ -1114,8 +1116,6 @@ class TestController < ApplicationController
   AGENT_CHAT_LAB_CONTROLLERS = %w[PagesController AgentChatPagesController Studio::AgentChatsController Studio::VoiceTakesController].freeze
 
   def agent_chat_lab
-    return head(:not_found) unless Rails.env.local?
-
     require Rails.root.join("test/support/agent_chat_contract_hub").to_s
     hub = AgentChatContractHub.shared(token: "e2e-agent-chat", answer_after: 0.6)
     if request.post?
