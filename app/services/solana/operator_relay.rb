@@ -99,7 +99,12 @@ module Solana
     # relay never has to load one to learn its address.
     def self.issue(action:, wire:, admin_id:, facts:, now: Time.current)
       raise ArgumentError, "unknown operator action #{action.inspect}" unless ACTIONS.include?(action.to_s)
-      signature = SignedRelay.built_signature(wire)
+      signature =
+        begin
+          SignedRelay.built_signature(wire)
+        rescue WireMessage::MalformedError
+          nil
+        end
       raise ArgumentError, "the built wire does not carry its fee payer's signature" if signature.blank?
 
       verifier.generate(

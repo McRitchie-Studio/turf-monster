@@ -600,6 +600,9 @@ Rails.application.routes.draw do
     get  "vault_init",                         to: "vault_init#show",       as: :vault_init
     post "vault_init/build",                   to: "vault_init#build",      as: :build_vault_init
     post "vault_init/confirm",                 to: "vault_init#confirm",    as: :confirm_vault_init
+    # The server sends the signed wire and reads its fate (Solana::OperatorRelay).
+    post "vault_init/relay",                   to: "vault_init#relay",        as: :relay_vault_init
+    post "vault_init/relay_status",            to: "vault_init#relay_status", as: :relay_status_vault_init
 
     # Vault state — pause / unpause (M5, v0.15.0). Emergency stop for
     # user-facing funds operations. 2-of-3 cosign; same direct-cosign
@@ -608,6 +611,8 @@ Rails.application.routes.draw do
     post "vault_state/pause",                  to: "vault_state#pause",     as: :pause_vault_state
     post "vault_state/unpause",                to: "vault_state#unpause",   as: :unpause_vault_state
     post "vault_state/confirm",                to: "vault_state#confirm",   as: :confirm_vault_state
+    post "vault_state/relay",                  to: "vault_state#relay",        as: :relay_vault_state
+    post "vault_state/relay_status",           to: "vault_state#relay_status", as: :relay_status_vault_state
 
     # Authorities — the read-only overview of WHO CAN DO WHAT (vault signer
     # set, the per-action threshold table, and the Squads upgrade multisig),

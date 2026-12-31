@@ -317,6 +317,23 @@ class Rack::Attack
     end
   end
 
+  ### Throttle: the operator's vault relay (pause, unpause, vault init)
+  # The server sends the operator's signed wire and reads its fate
+  # (Solana::OperatorRelay), so each call fronts the paid RPC provider. Keyed
+  # on the session's user like the wallet relay above. The limits sit above
+  # what one operator's page does (a send, then a read every two seconds) and
+  # far below a loop. Admin::OperatorRelayActions counts per admin as well.
+  operator_relay_paths = %w[/admin/vault_state/relay /admin/vault_init/relay].freeze
+  operator_relay_status_paths = %w[/admin/vault_state/relay_status /admin/vault_init/relay_status].freeze
+
+  throttle("operator_relay/user", limit: 10, period: 1.minute) do |req|
+    relay_user_key.call(req) if req.post? && operator_relay_paths.include?(req.path)
+  end
+
+  throttle("operator_relay_status/user", limit: 60, period: 1.minute) do |req|
+    relay_user_key.call(req) if req.post? && operator_relay_status_paths.include?(req.path)
+  end
+
   ### Throttle: TIER-1 general interactive writes (rate-limit epic, Phase 1)
   # A forgiving per-IP flood backstop on the bursty guest/player write actions.
   # STRICT allowlist: the matcher returns ip ONLY for these enumerated write

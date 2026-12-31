@@ -1,0 +1,96 @@
+module Admin
+  # The two endpoints that put an operator's vault action on the chain and
+  # read what became of it, for a controller whose page used to do both from
+  # the browser (Admin::VaultStateController, Admin::VaultInitController).
+  #
+  #   POST <page>/relay         { relay_ticket, signed_tx }
+  #   POST <page>/relay_status  { relay_ticket }
+  #
+  # Both answer `{ state, message, tx_signature, chain_error, detail }`, where
+  # `state` is one of Solana::OperatorRelay::STATES. The page shows that state
+  # to the operator as it is; there is no state here that means "wait and see".
+  #
+  # THE SERVER SIGNS NOTHING HERE. See Solana::OperatorRelay.
+  #
+  # Authorization is the including controller's own `require_admin`, the same
+  # filter that guards its page, build and confirm actions. The ticket also
+  # names the admin who built it, so one admin cannot relay another's build.
+  #
+  # The including controller defines RELAY_ACTIONS: the operator actions its
+  # page serves. A ticket for any other action is refused.
+  module OperatorRelayActions
+    extend ActiveSupport::Concern
+
+    RELAY_LIMIT = 10   # a minute, per admin. A brake pulled ten times a minute is not a brake.
+    STATUS_LIMIT = 60  # a minute, per admin. The page reads every two seconds.
+
+    def relay
+      return render_operator_relay_throttled if operator_relay_throttled?("operator_relay", RELAY_LIMIT)
+
+      outcome = Solana::OperatorRelay.new.relay!(
+        token: params[:relay_ticket], signed_wire: params[:signed_tx].to_s,
+        admin_id: current_user.id, actions: self.class::RELAY_ACTIONS
+      )
+      Rails.logger.info("[operator-relay] admin=#{current_user.id} #{controller_name} state=#{outcome.state} sig=#{outcome.signature}")
+      render json: outcome.as_json
+    rescue Solana::OperatorRelay::Refused => e
+      Rails.logger.warn("[operator-relay][refused] admin=#{current_user&.id} #{controller_name} reason=#{e.reason}")
+      render json: { state: "not_sent", message: e.message }, status: :unprocessable_entity
+    rescue StandardError => e
+      # Raised somewhere between the ticket and the send, so this cannot say
+      # which side of the send it fell on. The page is told exactly that, and
+      # keeps reading the chain.
+      log_operator_relay_error(e)
+      render json: {
+        state: "send_unclear",
+        message: "SEND UNCLEAR. The server hit an error (#{e.class.name.demodulize}) while relaying, so the transaction " \
+                 "may or may not have been sent. The status below is read from the chain."
+      }, status: :internal_server_error
+    end
+
+    def relay_status
+      return render_operator_relay_throttled if operator_relay_throttled?("operator_relay_status", STATUS_LIMIT)
+
+      outcome = Solana::OperatorRelay.new.status(
+        token: params[:relay_ticket], admin_id: current_user.id, actions: self.class::RELAY_ACTIONS
+      )
+      render json: outcome.as_json
+    rescue Solana::OperatorRelay::Refused => e
+      Rails.logger.warn("[operator-relay][refused] admin=#{current_user&.id} #{controller_name} status reason=#{e.reason}")
+      render json: { state: "status_unread", message: e.message }, status: :unprocessable_entity
+    rescue StandardError => e
+      log_operator_relay_error(e)
+      render json: { state: "status_unread", message: Solana::OperatorRelay::MESSAGES[:status_unread] },
+             status: :internal_server_error
+    end
+
+    private
+
+    # Seal the ticket for a wire a build action has just returned. `fee_payer`
+    # is read here, where the builder has just used the server's key, so the
+    # relay never loads one.
+    def operator_relay_ticket(action, wire, facts)
+      Solana::OperatorRelay.issue(
+        action: action, wire: wire, admin_id: current_user.id,
+        facts: facts.merge(fee_payer: Solana::Keypair.admin.to_base58)
+      )
+    end
+
+    def operator_relay_throttled?(bucket, limit)
+      Solana::RelayThrottle.over?(bucket, "admin-#{current_user.id}", limit: limit)
+    end
+
+    def render_operator_relay_throttled
+      render json: { state: "not_sent", message: "Too many requests in one minute, so nothing was sent. Wait a minute and try again." },
+             status: :too_many_requests
+    end
+
+    def log_operator_relay_error(error)
+      Rails.logger.error("[operator-relay] admin=#{current_user&.id} #{controller_name}##{action_name} " \
+                         "#{error.class}: #{Solana::Config.redact_message(error.message).to_s[0, 300]}")
+      create_error_log(error).save!
+    rescue StandardError => e
+      Rails.logger.error("[operator-relay] could not record a failure: #{e.class}")
+    end
+  end
+end

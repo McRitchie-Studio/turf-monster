@@ -257,8 +257,18 @@ class Admin::VaultInitTreasuryAuthorityTest < ActionDispatch::IntegrationTest
   class BuildingVault
     def read_vault_state(**_opts) = nil
 
+    # A REAL wire, on a stub RPC: the build seals a relay ticket for it
+    # (Solana::OperatorRelay.issue), and a ticket names a transaction. The
+    # real vault is made here, before Solana::Vault.new is stubbed to this.
+    def initialize
+      @real = Solana::Vault.new(client: RelayStubClient.new)
+    end
+
     def build_initialize_vault(creator_pubkey:, signers:, threshold:, treasury_authority:)
-      { serialized_tx: "FAKE_TX", signers: signers, threshold: threshold,
+      wire = @real.build_initialize_vault(
+        creator_pubkey: creator_pubkey, signers: signers, threshold: threshold, treasury_authority: treasury_authority
+      )[:serialized_tx]
+      { serialized_tx: wire, signers: signers, threshold: threshold,
         treasury_authority: treasury_authority, creator: creator_pubkey }
     end
   end
