@@ -401,6 +401,22 @@ class Admin::OperatorRelayEndpointsTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "a throttled status read answers STATUS UNREAD, never NOT SENT for a wire that was sent" do
+    log_in_as(@admin)
+    on_stub_chain do
+      built = build_pause
+      relay(built["relay_ticket"], sign(built["serialized_tx"], @cosigner))
+
+      Rails.stub :cache, ActiveSupport::Cache::MemoryStore.new do
+        travel_to Time.zone.at(Time.current.to_i / 60 * 60) do
+          (Admin::OperatorRelayActions::STATUS_LIMIT + 1).times { relay_status(built["relay_ticket"]) }
+          assert_response :too_many_requests
+          assert_equal "status_unread", response.parsed_body["state"]
+        end
+      end
+    end
+  end
+
   # ── the builds answer with no endpoint ───────────────────────────────────
 
   test "no build, relay or status answer carries an RPC endpoint" do

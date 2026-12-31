@@ -79,7 +79,7 @@ module Admin
     end
 
     def relay_status
-      return render_operator_relay_throttled if operator_relay_throttled?("operator_relay_status", STATUS_LIMIT)
+      return render_operator_status_throttled if operator_relay_throttled?("operator_relay_status", STATUS_LIMIT)
 
       outcome = Solana::OperatorRelay.new.status(
         token: params[:relay_ticket], admin_id: current_user.id, actions: self.class::RELAY_ACTIONS
@@ -129,6 +129,13 @@ module Admin
 
     def render_operator_relay_throttled
       render json: { state: "not_sent", message: "Too many requests in one minute, so nothing was sent. Wait a minute and try again." },
+             status: :too_many_requests
+    end
+
+    # A refused READ is no verdict on a wire that may be sent: never `not_sent`.
+    def render_operator_status_throttled
+      render json: { state: "status_unread", message: "STATUS UNREAD. Too many status reads in one minute, so this " \
+                                                      "one was not made. This says nothing about the transaction." },
              status: :too_many_requests
     end
 
