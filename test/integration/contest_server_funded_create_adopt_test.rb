@@ -128,6 +128,23 @@ class ContestServerFundedCreateAdoptTest < ActiveSupport::TestCase
     assert_not Contest.exists?(contest.id)
   end
 
+  # The write-ahead stamp is update_columns, so the before_save that clears a
+  # ceiling when the signature changes does not run for it. The stamp clears
+  # the ceiling itself: a ceiling left from an earlier wire would let the
+  # sweep call THIS create dead while it can still land.
+  test "the write-ahead stamp drops a ceiling left by an earlier wire; the new create gets its own" do
+    contest = new_contest("stale-create-ceiling")
+    contest.update_columns(onchain_last_valid_block_height: 5)
+    rpc = ChainRpc.new(landed: false, send_raises: http_error(503))
+
+    assert_raises(Contest::OnchainCreateUncertain) { run_create(contest, vault_on(rpc)) }
+
+    contest.reload
+    assert contest.onchain_tx_signature.present?
+    assert_equal 1_000 + OnchainSendVerdict::BLOCKHASH_LIFETIME_BLOCKS + OnchainSendVerdict::BLOCKHASH_CEILING_MARGIN,
+                 contest.onchain_last_valid_block_height, "the old wire's ceiling (5) must not survive the new signature"
+  end
+
   test "CONTROL — a refused simulation deletes the row and sends nothing" do
     contest = new_contest("refused-before-send")
     rpc = ChainRpc.new(landed: true, send_raises: http_error(503),

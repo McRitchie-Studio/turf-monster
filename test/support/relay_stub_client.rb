@@ -53,9 +53,21 @@ class RelayStubClient
     value == :echo ? Solana::WireMessage.parse_base64(wire).signature : value
   end
 
+  # `status` may be a callable taking the number of status reads made so far,
+  # this one included, so a test can answer the first read one way and the
+  # second another (#status_from_second_read).
   def confirm_transaction(signature, **_options)
     calls << [:confirm_transaction, signature]
-    { "value" => [answer(@status)] }
+    value = @status.respond_to?(:call) ? @status.call(count(:confirm_transaction)) : @status
+    { "value" => [answer(value)] }
+  end
+
+  # The next status read answers nil and every read after it answers `late`:
+  # what a caller sees when the transaction shows up between its first read
+  # and the re-read the death proof makes.
+  def status_from_second_read(late)
+    first = count(:confirm_transaction) + 1
+    @status = ->(read) { read > first ? late : nil }
   end
 
   # The cluster's block height at the commitment asked for. A Hash answers per

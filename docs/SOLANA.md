@@ -1456,9 +1456,26 @@ ticket. A row with none is given one by its first verdict read, which is
 sound because the wire already exists; it only starts the count later. The
 five-minute rule is kept as a floor and is never the proof. A wire anchored
 on a durable nonce is not bounded by a block height: it is dead only when its
-nonce account, read at `finalized`, no longer holds the value the wire was
-built on (`PendingTransaction#send_expiry_proof`). `:ambiguous` rewinds
-nothing, rebuilds nothing and signs nothing.
+nonce account, read at `finalized` and owned by the System Program, no longer
+holds the value the wire was built on (`PendingTransaction#send_expiry_proof`).
+An account under any other owner, or a reply that names no owner, proves
+nothing. `:ambiguous` rewinds nothing, rebuilds nothing and signs nothing.
+
+**The verdict carries the status it was judged on**
+(`OnchainSendVerdict#judge_send`, a `Judgment` of verdict and status). When
+the caller's first read is absent, the verdict comes from the second read,
+which can show a landing or a failure. A caller that logs, shows or stores
+what the chain said reads `judgment.status` or `judgment.err`, never its own
+first read. `#chain_send_verdict` is the same call for a caller that needs the
+verdict alone.
+
+**A write that acts on a verdict names the signature it judged.** The chain is
+read up to three times between loading a row and acting, and another run can
+move the row in that time. `CdpRampTransaction#reset_failed_send!`,
+`#rearm_after_failed_send!`, `#mark_sent!` and `#mark_sending!` are each one
+UPDATE conditional on the status and signature they expect, as
+`PendingTransaction#rewind_broadcast!` is. Each answers whether it won, and a
+retry is queued or built only on a win.
 
 **Proof of reserves reads on the server.** Measured 2026-12-30:
 `api.mainnet-beta.solana.com` answers 403 to any request that carries an

@@ -204,6 +204,129 @@ class CdpRampTransactionTest < ActiveSupport::TestCase
     assert sent.sent?
   end
 
+  # ── EVERY SEND WRITE IS CONDITIONAL ON THE ROW IT JUDGED ──────────────────
+  #
+  # Each test holds a STALE object: loaded before a rival moved the row. The
+  # object's own attributes still pass the old in-memory guards, so only a
+  # WHERE clause on the row itself can refuse the write.
+
+  def stale_and_rival(**attrs)
+    ramp = build_ramp(direction: "offramp", **attrs).tap(&:save!)
+    [ramp, CdpRampTransaction.find(ramp.id)]
+  end
+
+  def assert_row(ramp, status:, signature:)
+    row = CdpRampTransaction.find(ramp.id)
+    assert_equal [status, signature], [row.status, row.sent_signature]
+  end
+
+  test "reset_failed_send! rewinds only the signature it was given, and reports a lost rewind" do
+    stale, rival = stale_and_rival(status: "sending", sent_signature: "SigA", broadcast_at: 6.minutes.ago,
+                                   last_valid_block_height: 1_000)
+    assert rival.reset_failed_send!("SigA")
+    assert rival.mark_sending!("SigB", last_valid_block_height: 2_000)
+
+    assert_not stale.reset_failed_send!("SigA"), "SigA is no longer the row's send"
+    assert_row stale, status: "sending", signature: "SigB"
+    assert_equal "SigB", stale.sent_signature, "a lost write reloads the object"
+    assert_equal 2_000, stale.last_valid_block_height
+
+    assert_not rival.reset_failed_send!("SigA"), "naming the wrong signature rewinds nothing"
+    assert_not rival.reset_failed_send!(nil)
+    assert_row stale, status: "sending", signature: "SigB"
+  end
+
+  test "mark_sending! claims only a row that is still cdp_created: one of two stale claimants wins" do
+    stale, rival = stale_and_rival(status: "cdp_created")
+
+    assert rival.mark_sending!("SigA", last_valid_block_height: 1_000)
+    assert_not stale.mark_sending!("SigB", last_valid_block_height: 2_000), "the row was claimed after this object loaded"
+    assert_row stale, status: "sending", signature: "SigA"
+    assert_equal 1_000, CdpRampTransaction.find(stale.id).last_valid_block_height
+  end
+
+  test "mark_sending! does not claim a row that reached a terminal state after it loaded" do
+    stale, rival = stale_and_rival(status: "cdp_created")
+    assert rival.mark_expired!
+
+    assert_not stale.mark_sending!("SigLate")
+    assert_row stale, status: "expired", signature: nil
+  end
+
+  test "mark_sent! records a landing only on the row that still names the signature it holds" do
+    stale, rival = stale_and_rival(status: "sending", sent_signature: "SigA", broadcast_at: 6.minutes.ago)
+    rival.reset_failed_send!("SigA")
+    rival.mark_sending!("SigB")
+
+    assert_not stale.mark_sent!("SigA")
+    assert_row stale, status: "sending", signature: "SigB"
+
+    stale_blank = CdpRampTransaction.find(stale.id)
+    rival.reset_failed_send!("SigB")
+    assert_not stale_blank.mark_sent!, "nor with no signature named: the object's own is the condition"
+    assert_row stale, status: "cdp_created", signature: nil
+  end
+
+  test "rearm_after_failed_send! counts one failed landing once, and only for the signature given" do
+    stale, rival = stale_and_rival(status: "sending", sent_signature: "SigA", broadcast_at: 6.minutes.ago)
+
+    assert_equal :rearmed, rival.rearm_after_failed_send!("SigA")
+    assert_not stale.rearm_after_failed_send!("SigA"), "the same landing is not counted twice"
+    assert_equal 1, CdpRampTransaction.find(stale.id).failed_send_count
+
+    rival.mark_sending!("SigB")
+    assert_not CdpRampTransaction.find(stale.id).rearm_after_failed_send!("SigA"), "SigB did not fail"
+    assert_row stale, status: "sending", signature: "SigB"
+    assert_equal 1, CdpRampTransaction.find(stale.id).failed_send_count
+  end
+
+  # The poll's and the return page's transitions, on the same footing. The
+  # dangerous one is a stale pre-CDP object writing cdp_created (or returned)
+  # over a row whose transfer is already out: the next send job would build
+  # a second transfer.
+  test "mark_cdp_created! does not write cdp_created over a row a send has already claimed" do
+    stale, rival = stale_and_rival(status: "returned")
+    assert rival.mark_cdp_created!
+    assert rival.mark_sending!("SigA")
+
+    assert_not stale.mark_cdp_created!
+    assert_row stale, status: "sending", signature: "SigA"
+  end
+
+  test "mark_returned! stamps the return on a stale object without moving a row that is further along" do
+    stale, rival = stale_and_rival(status: "token_minted")
+    rival.mark_cdp_created!
+    rival.mark_sending!("SigA")
+
+    assert stale.mark_returned!
+    assert_row stale, status: "sending", signature: "SigA"
+    assert CdpRampTransaction.find(stale.id).returned_at.present?, "the return itself is still recorded"
+
+    first = CdpRampTransaction.find(stale.id).returned_at
+    travel 1.minute do
+      CdpRampTransaction.find(stale.id).mark_returned!
+    end
+    assert_equal first, CdpRampTransaction.find(stale.id).returned_at, "stamped once"
+  end
+
+  test "mark_token_minted! does not move a row that left initiated after it loaded" do
+    stale, rival = stale_and_rival(status: "initiated")
+    rival.mark_returned!
+
+    assert_not stale.mark_token_minted!
+    assert_row stale, status: "returned", signature: nil
+  end
+
+  test "a terminal write from a stale object does not replace the terminal state the row already reached" do
+    { mark_failed!: "success", mark_expired!: "success", mark_success!: "failed" }.each do |late, reached|
+      stale, rival = stale_and_rival(status: "sent", sent_signature: "Sig-#{late}")
+      assert rival.public_send("mark_#{reached == 'success' ? 'success' : 'failed'}!")
+
+      assert_not stale.public_send(late), late.to_s
+      assert_row stale, status: reached, signature: "Sig-#{late}"
+    end
+  end
+
   # ── THE FAILED-SEND CAP (cap-cashout-failed-send-rearms) ──────────────────
   #
   # A Phantom cash-out wire names the HOUSE as fee payer, and a wire that

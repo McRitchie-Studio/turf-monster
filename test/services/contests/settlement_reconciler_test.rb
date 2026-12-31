@@ -206,6 +206,45 @@ class Contests::SettlementReconcilerTest < ActiveJob::TestCase
     assert_equal 0, TransactionLog.where(source: @contest).count
   end
 
+  # THE VERDICT CARRIES THE STATUS IT WAS JUDGED ON. The first status read is
+  # absent, the chain is past the row's ceiling, and the SECOND read shows the
+  # settle failed at finalized. Everything after the verdict reads that
+  # status, never the first (nil) one.
+  def failure_on_second_read(code = 6047)
+    failed = failed_status(code)
+    { SIGNATURE => ->(read) { read >= 2 ? failed : nil } }
+  end
+
+  test "a failure seen only on the second status read rewinds the row with the chain's own error as the reason" do
+    chain = Chain.new(statuses: failure_on_second_read, contest_status: "Open")
+
+    result = assert_nothing_raised { lapsed!(chain) }
+
+    assert_equal :failed, result.status
+    assert_equal ["pending", nil], [@tx.reload.status, @tx.tx_signature]
+    assert_match "landed and failed", @contest.reload.settlement_error
+    assert_match "6047", @contest.settlement_error, "the reason names the judged status's error"
+    assert_match "Nothing was paid", @contest.settlement_error
+  end
+
+  # With the first (nil) status this read as "no status and a Settled
+  # account", which records the settle under the row's signature. That
+  # signature FAILED: another transaction paid.
+  test "a failure seen only on the second read and a Settled account: never recorded under the failed signature" do
+    chain = Chain.new(statuses: failure_on_second_read, contest_status: "Settled",
+                      transactions: { SIGNATURE => settle_transaction_info(account: @contest.onchain_contest_id) })
+
+    result = nil
+    assert_no_enqueued_jobs(only: WinnerNotificationJob) { result = lapsed!(chain) }
+
+    assert_equal :unverified, result.status
+    assert_equal "settlement_pending", @contest.reload.status
+    assert_match "reads Settled on chain", @contest.settlement_error
+    assert_row_kept!
+    refute_nothing_was_paid!
+    assert_equal 0, TransactionLog.where(source: @contest).count
+  end
+
   test "a failed signature and an account read that fails: nothing changes" do
     chain = Chain.new(statuses: { SIGNATURE => failed_status(6047) }, contest_raises: "timeout")
 

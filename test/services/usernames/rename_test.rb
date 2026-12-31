@@ -254,6 +254,37 @@ class Usernames::RenameTest < ActiveSupport::TestCase
     end
   end
 
+  # The verdict carries the status it was judged on. The first read is absent,
+  # the chain is past the ceiling, and the SECOND read shows the rename failed
+  # at finalized: the error logged is that read's. It was read off the first
+  # (nil) status and raised.
+  test "status: a failure seen only on the second status read closes the rename as failed, with no raise" do
+    @client.block_height = BUILD_HEIGHT
+    row = relayed
+    @client.block_height = CEILING + 1
+
+    travel_to 6.minutes.from_now do
+      @client.status_from_second_read(RelayStubClient::FAILED.merge("confirmationStatus" => "finalized"))
+
+      outcome = assert_nothing_raised { @service.status(row) }
+      assert_equal :failed, outcome.state
+      assert_equal "failed", row.reload.status
+    end
+  end
+
+  test "the sweep closes a rename whose failure shows only on the second status read" do
+    @client.block_height = BUILD_HEIGHT
+    row = relayed
+    @client.block_height = CEILING + 1
+
+    travel_to 6.minutes.from_now do
+      @client.status_from_second_read(RelayStubClient::FAILED.merge("confirmationStatus" => "finalized"))
+
+      Usernames::Rename.sweep(client: @client)
+      assert_equal "failed", row.reload.status
+    end
+  end
+
   test "status: a rename nobody reported expires from its build time, on the same proof" do
     @client.block_height = BUILD_HEIGHT
     row = prepare

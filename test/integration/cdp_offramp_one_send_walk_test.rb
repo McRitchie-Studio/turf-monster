@@ -204,6 +204,42 @@ class CdpOfframpOneSendWalkTest < ActionDispatch::IntegrationTest
     end
   end
 
+  # THE VERDICT CARRIES THE STATUS IT WAS JUDGED ON. The first status read is
+  # absent, the finalized height is past the ceiling, and the SECOND read
+  # shows the send failed at finalized. Cosign used to read the error off the
+  # first (nil) status: the player got a 422 carrying a raw NoMethodError and
+  # the re-arm rolled back. (The reviewer's probe.)
+  test "a failure seen only on the second status read re-arms and counts once, with the chain's own error" do
+    ramp = create_ramp(cashout_deadline_at: 29.minutes.from_now)
+    vault = FakeVault.new
+    sig = first_send(ramp, vault)
+    first_broadcast_at = ramp.broadcast_at
+
+    travel 10.minutes do
+      late_failure = { sig => ->(read) { read >= 2 ? FAILED_FINAL : nil } }
+      logged = nil
+      capture = lambda do |error, **|
+        logged = error.message
+        nil
+      end
+      ErrorLog.stub :capture!, capture do
+        cosign(ramp, vault: vault, statuses: late_failure, height: FAR_PAST)
+      end
+
+      assert_response :success, response.body
+      assert_no_match(/undefined method/, response.body)
+      ramp.reload
+      assert ramp.sending?, "re-armed and claimed again by this cosign"
+      # The fake vault signs every wire with one canned signature, so the new
+      # claim shows in its broadcast anchor, not in the signature.
+      assert_operator ramp.broadcast_at, :>, first_broadcast_at + 9.minutes, "a fresh claim, with a fresh anchor"
+      assert_equal 1, ramp.failed_send_count, "the house-paid failure is counted once"
+      assert_equal 2, vault.offramp_cosign_calls.size
+      assert_match(/#{Regexp.escape(sig)}/, logged.to_s)
+      assert_match(/InstructionError/, logged.to_s, "the logged error is the judged status's, not nil")
+    end
+  end
+
   test "prepare on a sending row writes no send state: a prepared retry that is never cosigned changes nothing" do
     ramp = create_ramp
     vault = FakeVault.new

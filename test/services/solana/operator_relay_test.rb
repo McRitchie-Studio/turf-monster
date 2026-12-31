@@ -405,6 +405,31 @@ class Solana::OperatorRelayTest < ActiveSupport::TestCase
     assert_equal :sent_unconfirmed, status_of(token).state
   end
 
+  # The verdict carries the status it was judged on. The first read is absent,
+  # the chain is past the ticket's ceiling, and the SECOND read shows the
+  # action failed at finalized. The panel shows that read's error; it was read
+  # off the first (nil) status and raised.
+  test "status: a failure seen only on the second status read is FAILED, with the chain's error" do
+    token = ticket("pause", @built, @facts, ceiling: 1_000)
+    @client.block_height = 1_001
+
+    travel_to Time.current + Solana::OperatorRelay::LAPSE + 1.second do
+      @client.status_from_second_read(RelayStubClient::FAILED.merge("confirmationStatus" => "finalized"))
+      failed = assert_nothing_raised { status_of(token) }
+
+      assert_equal :failed, failed.state
+      assert_equal RelayStubClient::FAILED["err"], failed.err
+      assert_match(/program error 6001/, failed.detail)
+
+      # At processed on the second read: not final, and the error still shows.
+      @client.status_from_second_read(RelayStubClient::FAILED.merge("confirmationStatus" => "processed"))
+      forked = status_of(token)
+      assert_equal :sent_unconfirmed, forked.state
+      assert_match(/\AFAILED \(NOT FINAL\)\./, forked.message)
+      assert_equal RelayStubClient::FAILED["err"], forked.err
+    end
+  end
+
   test "status names the built transaction, and reads only" do
     assert_equal Solana::SignedRelay.built_signature(@built), status.signature
     assert_empty @client.sent
