@@ -82,7 +82,7 @@
 #     must start with `http:` or `https:`" and every Phantom flow on the site (entry,
 #     contest create, cosign, off-ramp) is dead. Measured, not supposed: that is the exact
 #     error this spec produced when public_rpc_url was mutated to return "".
-#   (2026-12-30: this second spec is GONE. /proof-of-reserves now reads the chain on the
+#   (This second spec is GONE. /proof-of-reserves now reads the chain on the
 #   server and hands the browser no endpoint; e2e/proof_of_reserves.spec.js holds the page.
 #   What follows is the record of why the spec existed.)
 #   · /proof-of-reserves printing its endpoint to the visitor as page text. The server

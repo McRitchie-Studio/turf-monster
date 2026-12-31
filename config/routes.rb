@@ -116,10 +116,9 @@ Rails.application.routes.draw do
   # phrase, buy $25 of USDC through MoonPay inside Phantom, enter a contest.
   get "getting-started", to: "pages#getting_started", as: :getting_started
 
-  # Public proof-of-reserves. The SERVER reads each listed contest's Contest
-  # PDA and prize-pool token account in one batched RPC call
-  # (Solana::ReserveReader, cached briefly) and renders the figures; the
-  # browser makes no RPC call. Throttled per IP in rack_attack.rb.
+  # Public proof-of-reserves. The SERVER reads each listed contest's Contest PDA
+  # and prize-pool token account in one batched, briefly cached RPC call
+  # (Solana::ReserveReader); the browser makes none. Throttled in rack_attack.rb.
   get "proof-of-reserves", to: "proof_of_reserves#show", as: :proof_of_reserves
 
   # Public contract transparency page — infographic of the turf-vault
