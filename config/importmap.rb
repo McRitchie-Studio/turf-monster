@@ -56,7 +56,6 @@ every_page = %w[
   controllers/leaderboard_controller turf/leaderboard
   controllers/leaderboard_poll_controller turf/leaderboard_poll
   controllers/newsletter_state_controller turf/newsletter_state
-  controllers/proof_of_reserves_controller turf/proof_of_reserves
   controllers/referral_share_controller turf/referral_share turf/enter_leave
   controllers/reveal_controller turf/reveal
   controllers/reveal_follow_up_controller

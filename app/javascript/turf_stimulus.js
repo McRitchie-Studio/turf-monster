@@ -57,7 +57,6 @@ import FrameReloadController from "controllers/frame_reload_controller"
 import LeaderboardController from "controllers/leaderboard_controller"
 import LeaderboardPollController from "controllers/leaderboard_poll_controller"
 import NewsletterStateController from "controllers/newsletter_state_controller"
-import ProofOfReservesController from "controllers/proof_of_reserves_controller"
 import ReferralShareController from "controllers/referral_share_controller"
 import RevealController from "controllers/reveal_controller"
 import RevealFollowUpController from "controllers/reveal_follow_up_controller"
@@ -104,7 +103,6 @@ application.register("frame-reload", FrameReloadController)
 application.register("leaderboard", LeaderboardController)
 application.register("leaderboard-poll", LeaderboardPollController)
 application.register("newsletter-state", NewsletterStateController)
-application.register("proof-of-reserves", ProofOfReservesController)
 application.register("referral-share", ReferralShareController)
 application.register("reveal", RevealController)
 application.register("reveal-follow-up", RevealFollowUpController)

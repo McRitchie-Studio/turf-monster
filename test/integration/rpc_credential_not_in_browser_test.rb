@@ -1,4 +1,5 @@
 require "test_helper"
+require "support/reserve_fixtures"
 
 # OPSEC — the browser must never receive a CREDENTIAL-BEARING RPC URL.
 #
@@ -77,16 +78,6 @@ class RpcCredentialNotInBrowserTest < ActionDispatch::IntegrationTest
     body[/id="cosign-config"[^>]*\sdata-rpc-url="([^"]*)"/, 1]
   end
 
-  # The page hands the endpoint to its controller and prints it as text; both
-  # must be the same clean URL.
-  def proof_of_reserves_rpc_url(body)
-    handed = body[/data-proof-of-reserves-rpc-url-value="([^"]*)"/, 1]
-    printed = body[%r{data-test="proof-of-reserves-rpc-url">([^<]*)<}, 1]
-    assert handed, "proof-of-reserves: the controller's rpc-url value is gone"
-    assert_equal handed, printed, "proof-of-reserves prints a different endpoint from the one it reads"
-    handed
-  end
-
   # The two admin vault pages render the live VaultState. FakeVault's default
   # state omits :signers / :threshold (the views call .length on them), so seed
   # a complete one here rather than widen the shared double for every suite.
@@ -146,15 +137,35 @@ class RpcCredentialNotInBrowserTest < ActionDispatch::IntegrationTest
     end
   end
 
-  # --- proof-of-reserves: PUBLIC, and renders the URL as visible page text ---
+  # --- proof-of-reserves: PUBLIC. The server reads; the browser gets no endpoint ---
 
-  test "the PUBLIC proof-of-reserves page never receives the credentialed RPC URL" do
+  # The page used to hand its controller an endpoint and print it as text. It
+  # now reads on the SERVER through the keyed provider, so the risk moved: the
+  # provider's own error text can carry its URL. This renders the page while
+  # the read fails with exactly such a message.
+  test "the PUBLIC proof-of-reserves page hands the browser no RPC URL, even when the keyed read fails" do
+    contests(:one).update_columns(onchain_contest_id: "4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T")
+    failing = ReserveFixtures::Client.new(raises: Solana::Client::RpcError.new("Network error: #{KEYED_RPC} refused"))
+    logged = []
+
     with_keyed_rpc_url do
-      get proof_of_reserves_path
-      assert_response :success
-      assert_browser_rpc_clean(proof_of_reserves_rpc_url(response.body), response.body,
-                               "proof_of_reserves #page_config[:rpc_url]")
+      Solana::Config.stub(:client, failing) do
+        ErrorLog.stub(:capture!, ->(error) { logged << error.message }) do
+          get proof_of_reserves_path
+        end
+      end
     end
+
+    assert_response :success
+    assert_no_match(/#{Regexp.escape(SENTINEL)}/, response.body, "the provider credential reached the public page")
+    # The layout's body[data-solana-rpc-url] serves the wallet flows and is
+    # guarded above; this is about what the PAGE itself hands over.
+    page = css_select('[data-test="proof-of-reserves"][data-reserves-status="unavailable"]').first
+    assert page, "the page did not render its unavailable state"
+    assert_no_match(/helius|rpc-url|api\.(?:mainnet-beta|devnet|testnet)\.solana\.com/i, page.to_html,
+                    "the page names an RPC endpoint; the browser reads nothing and needs none")
+    assert_equal 1, logged.length, "CONTROL: the keyed read ran and failed"
+    assert_no_match(/#{Regexp.escape(SENTINEL)}/, logged.first, "the ErrorLog carries the provider credential")
   end
 
   # --- the three admin cosign surfaces ---

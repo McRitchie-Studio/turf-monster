@@ -308,6 +308,17 @@ class Rack::Attack
     req.ip if req.post? && req.path.match?(%r{\A/contests/[^/]+/entry_payment_status\z})
   end
 
+  ### Throttle: the public proof-of-reserves page. It needs no account and
+  # its read fronts the paid RPC provider. Solana::ReserveReader's cache is the
+  # real meter (about one provider call per 45 seconds, whatever the traffic);
+  # this is the backstop for the day that cache is down and every load would
+  # read the chain. A person reloads a few times a minute. The route answers a
+  # format suffix too, so the match allows one.
+  PROOF_OF_RESERVES_PATH = %r{\A/proof-of-reserves(?:\.[^/]*)?/?\z}
+  throttle("proof_of_reserves/ip", limit: 30, period: 1.minute) do |req|
+    req.ip if req.get? && req.path.match?(PROOF_OF_RESERVES_PATH)
+  end
+
   ### Throttle: the agent API (/api/) — its own tier (docs/AGENT_API.md)
   # Every other rule in this file is an allowlist of browser paths, so a new
   # route defaults to EXEMPT. These two are deliberately a PREFIX match

@@ -1119,7 +1119,6 @@ These are gotchas that produce **silent no-ops or phantom DOM** rather than erro
 ### Inline JS that stays inline
 Some Alpine factories intentionally stay inline in `.erb` partials because Alpine evaluates `x-data` before importmap modules have finished executing. Keep these inline unless the surrounding component is refactored to a registered `Alpine.data(...)` factory loaded before Alpine starts:
 
-- `proofOfReserves()` in `app/views/proof_of_reserves/show.html.erb`
 - `contestChat()` and related chat helpers in `app/views/contests/_chat_panel.html.erb`
 - callback-bearing hold button expressions that depend on ERB interpolation
 

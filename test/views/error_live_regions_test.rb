@@ -74,8 +74,7 @@ class ErrorLiveRegionsTest < ActiveSupport::TestCase
     ["wallet_exports/show.html.erb", "errorText"]               => "alert",
     # The notify-me form (/turf-monster-v2 and its modal): the visitor just pressed Notify me
     # and is waiting on the answer, so a refusal is announced at once.
-    ["pages/_drop_notify_form.html.erb", "error"]              => "alert",
-    ["proof_of_reserves/show.html.erb", "bannerError"]          => "status"
+    ["pages/_drop_notify_form.html.erb", "error"]              => "alert"
   }.freeze
 
   LIVE = { "alert" => "assertive", "status" => "polite" }.freeze
@@ -103,8 +102,9 @@ class ErrorLiveRegionsTest < ActiveSupport::TestCase
   # A dynamic error paragraph is a <p> whose STATIC class paints it with the
   # theme's danger ink and whose content is written by Alpine or a Stimulus
   # controller. The static-class half is what separates it from a tone
-  # binding: proof_of_reserves has two <p> tags its controller turns danger-ink
-  # by tone, and they are status labels, not errors.
+  # binding, where a controller turns a status label danger-ink by tone.
+  # proof_of_reserves is not in SITES: the server renders its "Balance
+  # unavailable" sentence with the page, so it is content, never a later update.
   def self.discover
     found = []
     Dir.glob(VIEWS.join("**/*.html.erb")).sort.each do |file|
