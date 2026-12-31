@@ -227,9 +227,18 @@ class Contests::SettlementReconcilerTest < ActiveJob::TestCase
     assert_match "Nothing was paid", @contest.settlement_error
   end
 
-  # With the first (nil) status this read as "no status and a Settled
-  # account", which records the settle under the row's signature. That
-  # signature FAILED: another transaction paid.
+  # The row's signature FAILED and the account reads Settled: another
+  # transaction paid. The verdict is read off the judged (second) status, so
+  # the reconciler answers "another transaction paid" without asking the
+  # verifier, even when the verifier would pass (the stubbed transaction here
+  # carries no error, which no failed transaction on a real chain does).
+  #
+  # WHAT THE OLD CODE DID, stated exactly. It did NOT record a failed settle
+  # as paid. Judged on the first (nil) status, this case read as "no status
+  # and a Settled account" and went on to verify the row's signature, and
+  # Solana::TxVerifier refuses a transaction that carries an error. The old
+  # fault was in the test above, where the contest reads Open: the rewind
+  # read the error off the first (nil) status and raised NoMethodError.
   test "a failure seen only on the second read and a Settled account: never recorded under the failed signature" do
     chain = Chain.new(statuses: failure_on_second_read, contest_status: "Settled",
                       transactions: { SIGNATURE => settle_transaction_info(account: @contest.onchain_contest_id) })

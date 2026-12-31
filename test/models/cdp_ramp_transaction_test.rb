@@ -280,6 +280,42 @@ class CdpRampTransactionTest < ActiveSupport::TestCase
     assert_equal 1, CdpRampTransaction.find(stale.id).failed_send_count
   end
 
+  # THE COUNT IN THE WHERE CLAUSE, ON ITS OWN. In the test above the stale
+  # write is already refused by the status and the signature: the rival's
+  # re-arm cleared both. Here they still match. The rival counts SigA's failed
+  # landing and the row is then claimed again under the SAME signature (the
+  # model allows it; a resent wire carries the signature it always had). The
+  # stale object holds the status, the signature and a count of 0. Only the
+  # count says its landing was already counted. Without the count condition
+  # this write wins and one landing is counted twice, which ends a cash-out
+  # one failure early.
+  test "rearm_after_failed_send! is refused by the count alone when status and signature still match" do
+    stale, rival = stale_and_rival(status: "sending", sent_signature: "SigA", broadcast_at: 6.minutes.ago)
+
+    assert_equal :rearmed, rival.rearm_after_failed_send!("SigA")
+    assert rival.mark_sending!("SigA")
+    assert_row stale, status: "sending", signature: "SigA"
+    assert_equal 0, stale.failed_send_count, "CONTROL: the stale object still holds the count it loaded"
+
+    assert_not stale.rearm_after_failed_send!("SigA"), "the landing was counted once already"
+    assert_row stale, status: "sending", signature: "SigA"
+    assert_equal 1, CdpRampTransaction.find(stale.id).failed_send_count
+  end
+
+  # The same at the cap: a stale object must not end a row on a count it did
+  # not read.
+  test "rearm_after_failed_send! does not end a row from a stale count" do
+    stale, rival = stale_and_rival(status: "sending", sent_signature: "SigA", broadcast_at: 6.minutes.ago,
+                                   failed_send_count: CdpRampTransaction::MAX_FAILED_SENDS - 2)
+    assert_equal :rearmed, rival.rearm_after_failed_send!("SigA")
+    assert rival.mark_sending!("SigA")
+    fresh = CdpRampTransaction.find(stale.id)
+
+    assert_not stale.rearm_after_failed_send!("SigA")
+    assert_row stale, status: "sending", signature: "SigA"
+    assert_equal :exhausted, fresh.rearm_after_failed_send!("SigA"), "CONTROL: the object that read the row ends it"
+  end
+
   # The poll's and the return page's transitions, on the same footing. The
   # dangerous one is a stale pre-CDP object writing cdp_created (or returned)
   # over a row whose transfer is already out: the next send job would build
@@ -307,6 +343,28 @@ class CdpRampTransactionTest < ActiveSupport::TestCase
       CdpRampTransaction.find(stale.id).mark_returned!
     end
     assert_equal first, CdpRampTransaction.find(stale.id).returned_at, "stamped once"
+  end
+
+  # THE STATUS IN THE STAMP'S WHERE CLAUSE. #mark_returned! makes two writes,
+  # and the test above proves the second one's condition (a row further along
+  # is not moved to `returned`). This is the first write's: the `returned_at`
+  # stamp is conditional on the ROW not being terminal. A stale object that
+  # still reads token_minted passes the method's own `terminal?` check, so
+  # only the WHERE clause keeps it from stamping a return on a cash-out that
+  # has already failed, succeeded or expired.
+  %w[mark_failed! mark_success! mark_expired!].each do |terminal_write|
+    test "mark_returned! does not stamp a return on a row that went terminal after it loaded (#{terminal_write})" do
+      stale, rival = stale_and_rival(status: "token_minted")
+      assert rival.public_send(terminal_write)
+      terminal = rival.status
+      assert stale.token_minted?, "CONTROL: the stale object still reads token_minted"
+
+      stale.mark_returned!
+
+      row = CdpRampTransaction.find(stale.id)
+      assert_nil row.returned_at, "a return was stamped on a #{terminal} row"
+      assert_equal terminal, row.status
+    end
   end
 
   test "mark_token_minted! does not move a row that left initiated after it loaded" do
