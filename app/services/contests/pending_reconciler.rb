@@ -48,7 +48,7 @@
 #     asks again.
 #
 #   PDA ABSENT, SIGNATURE RECORDED → ASK THE CHAIN ABOUT THE SIGNATURE. A row
-#     carrying `onchain_tx_signature` was broadcast (finalize stamps it after
+#     carrying `onchain_tx_signature` was broadcast (finalize stamps it before
 #     its send; Contest#create_onchain! stamps it just before the server-funded
 #     send). It is deleted only on a CONFIRMED MISS: the signature failed on
 #     chain, or it is still absent from a history-searched getSignatureStatuses
@@ -303,7 +303,7 @@ module Contests
     # The window is anchored on the LATER of created_at and updated_at. Both
     # writers stamp the signature at or after the moment its blockhash was
     # fetched — Contest#hold_for_broadcast! just before the server-funded send,
-    # ContestsController#finalize just after the Phantom wire's send — so the
+    # ContestsController#finalize just before the Phantom wire's send — so the
     # later stamp can only push "lapsed" later, never earlier. Anchoring on
     # created_at alone could declare a create sent long after the row was
     # written dead while it is still landable.

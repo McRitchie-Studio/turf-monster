@@ -89,7 +89,7 @@ form is "Unpause Vault".
 | `Error: Connected Phantom (…) ≠ cosigner (…)` | Phantom is on another account. Nothing was signed. | Select the wallet in Phantom, click again. |
 | `Error: Signature verification failed`, or the red badge "NOT SENT" with "That transaction is not the one this server built, so it was NOT SENT. Build it again." | Phantom did not sign the message the server built (it changed it, or signed something else). The brake fails closed: nothing left the server. | Stop. This is the fault the drill exists to find. Note the wallet and Phantom version, and report it. |
 | Red badge "NOT SENT" with "The program refused this transaction in simulation." and an "Error" row | The program refused it, for example `Unauthorized`: the wallet is not seated on this cluster. Nothing left the server. | Read the error row. Check the seats. |
-| Yellow badge "SEND UNCLEAR" | The node gave no clean answer, or did not answer the send in 8 seconds. The transaction may be on its way. The page keeps reading the chain. | Wait. It becomes CONFIRMED, or after 30 seconds the page says so and gives the button back. |
+| Yellow badge "SEND UNCLEAR" | The node gave no clean answer, or did not answer the send in 8 seconds. The transaction may be on its way. The page keeps reading the chain. At the next read, about two seconds later, the badge changes to "SENT, UNCONFIRMED" when the chain has no record yet. That badge does not prove the send left: the message under it is the fact. | Wait. It becomes CONFIRMED, or after 30 seconds the page says so and gives the button back. |
 | Yellow badge "STATUS UNREAD" | The RPC provider did not answer a read. It says nothing about the transaction. | Wait, or reload to read the vault itself. |
 | `Error: The RPC provider did not answer in 8 seconds, so nothing was built and nothing was sent. Try again now.` | The build could not read the chain. Nothing exists to sign. | Click again. |
 | Red badge "FAILED ON CHAIN" | It landed and the program returned an error, named in the "Error" row. The vault did not change. | Read the error row. |
@@ -115,9 +115,11 @@ Steps:
    "Second cosigner (3 signatures required)". Select wallet A in Phantom.
 2. Click **Connect Phantom + Unpause**.
 3. Approve prompt 1 as wallet A.
-4. Open Phantom, switch to wallet B. The page waits up to three minutes for
-   the switch. If Phantom asks to connect wallet B to the site, allow it.
-   Approve prompt 2.
+4. Open Phantom, switch to wallet B. If Phantom asks to connect wallet B to
+   the site, allow it. Approve prompt 2. **Be quick: finish both approvals
+   within about one minute of the click.** The page waits up to three minutes
+   for the switch, but the transaction's blockhash lives only about a minute,
+   and a transaction signed after that cannot land.
 
 **Expect:** "SENT, UNCONFIRMED", then "CONFIRMED", then "Vault unpaused —
 reloading…". After the reload the card shows "ACTIVE".
@@ -129,15 +131,20 @@ reloading…". After the reload the card shows "ACTIVE".
 | "No second signer is available — unpause needs 3 vault signatures …" and a disabled button | The configured set offers no second wallet. Fix the seats; nothing can be signed. |
 | `Error: Timed out waiting for Phantom to switch to …` | Wallet B was not selected in three minutes. Nothing was sent. Click again. |
 | `Error: Phantom returned no signature for …` | The account selected in Phantom was not the one asked for. Nothing was sent. Click again. |
+| "SEND UNCLEAR", "The node says the blockhash is too old, so the transaction was most likely not sent." | More than about a minute passed between the click and the second approval. The vault is still paused. The page reads the chain and gives the button back after 30 seconds. Click again and finish both approvals inside a minute. |
 | "NOT SENT", "That build is too old to send…" | More than five minutes passed between the click and the second approval. Click again and sign promptly. |
 | Any badge from the table in step 1 | The same meaning. |
 
 ### 3. The same relay posted twice gives one transaction
 
-1. Pause again (step 1), with the Network tab open.
-2. In the Network tab find the request named `relay` (`POST
+1. In the Network tab, tick "Preserve log". The page reloads less than a
+   second after CONFIRMED, and without the tick Chrome clears the list.
+2. Pause again (step 1).
+3. In the Network tab find the request named `relay` (`POST
    /admin/vault_state/relay`). Note the `tx_signature` in its response.
-3. Right-click it and choose "Replay XHR".
+4. Right-click it and choose "Replay XHR". Do this within five minutes of the
+   click in step 2; after that the answer is NOT SENT, "That build is too old
+   to send", with no signature.
 
 **Expect:** the second response carries the same `tx_signature`. Its state is
 "confirmed" when the first has landed, and nothing was sent again; otherwise
@@ -289,6 +296,14 @@ paid and token-funded entry is refused.
    Phantom account 2"), which is in the same Phantom as `7ZDJ…` and is the
    quicker switch. Expect CONFIRMED, then the green badge "ACTIVE".
 
-The two approvals of an unpause must both happen within five minutes of the
-click. What each state on the page means: `RUNBOOK.md`, "Solana RPC Errors",
+**Before step 1,** read "Vault details", "Signers" on the page. It must list
+`7ZDJ…` and the second wallet he will use, and he must be able to open both
+in Phantom now. Do not pause mainnet for a drill without both: the pause
+takes one of his wallets, and lifting it takes two.
+
+The two approvals of an unpause must both happen within about one minute of
+the click, because the transaction's blockhash lives only that long. A slower
+unpause is not sent or cannot land ("SEND UNCLEAR", "the blockhash is too
+old"); the vault stays paused, and he clicks again. What each state on the
+page means: `RUNBOOK.md`, "Solana RPC Errors",
 "Emergency pause", and `docs/SOLANA.md`, "The operator's vault actions".
