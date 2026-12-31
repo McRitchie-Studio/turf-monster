@@ -50,42 +50,22 @@ class UsernameRenameIntentJsTest < ActiveSupport::TestCase
   #
   # `authed_fetch:` false is THE CALLBACK DOCUMENT — authedFetch ships in a
   # deferred importmap module, so on the one page complete() actually runs on it
-  # is simply not there. `poll:` false is the same fact about pollConfirmation,
-  # which lives in that identical module and which the OLD hook called directly.
-  def run_js(script, caller_alive: false, authed_fetch: true, poll: true, csrf_meta: "CSRF",
-             finalize_body: { "status" => "saved", "username" => "zed" }, finalize_status: 200)
-    fetch_js =
-      if authed_fetch
-        "window.authedFetch = function (u, o) { calls.push(['fetch', u, o]); " \
-          "return Promise.resolve({ json: function () { return Promise.resolve(#{finalize_body.to_json}); } }); };"
-      elsif finalize_status == 401
-        "window.fetch = function (u, o) { calls.push(['fetch', u, o]); " \
-          "return Promise.resolve({ status: 401, json: function () { return Promise.resolve({}); } }); };"
-      else
-        "window.fetch = function (u, o) { calls.push(['fetch', u, o]); " \
-          "return Promise.resolve({ status: 200, json: function () { return Promise.resolve(#{finalize_body.to_json}); } }); };"
-      end
-
-    poll_js =
-      if poll
-        "window.pollConfirmation = function (url, sig) { calls.push(['poll', url, sig]); return Promise.resolve({ confirmationStatus: 'confirmed' }); };"
-      else
-        # No pollConfirmation: the fallback runs, and it reaches for window.fetch
-        # against the RPC endpoint. Answer one 'confirmed' immediately so the
-        # test does not sit through a real 1.5s interval.
-        <<~NOPOLL
-          var _realFetch = window.fetch;
-          window.fetch = function (u, o) {
-            if (String(u).indexOf('rpc.test') !== -1) {
-              calls.push(['rpc', u, JSON.parse(o.body).method]);
-              return Promise.resolve({ ok: true, json: function () {
-                return Promise.resolve({ result: { value: [{ confirmationStatus: 'confirmed', err: null }] } });
-              } });
-            }
-            return _realFetch(u, o);
-          };
-        NOPOLL
-      end
+  # is simply not there.
+  #
+  # THE WORLD HAS NO SOLANA IN IT, ON PURPOSE. There is no `solanaWeb3`, no
+  # `pollConfirmation` and no RPC URL on the body: the handlers used to reach
+  # for all three, and a handler that still does throws a ReferenceError here.
+  # Every request the handlers make is recorded with its URL, so a test can
+  # assert that each one went to the app.
+  #
+  # `relay:` is what accounts#relay_username answers. `statuses:` are the
+  # answers accounts#username_status gives, in order (the last one repeats).
+  def run_js(script, caller_alive: false, authed_fetch: true, csrf_meta: "CSRF",
+             relay: { "status" => "ok", "state" => "pending", "signature" => "SERVER_SIG" }, relay_status: 200,
+             statuses: [{ "status" => "ok", "state" => "confirmed", "signature" => "SERVER_SIG" }],
+             finalize_body: { "status" => "saved", "username" => "zed" }, finalize_status: 200,
+             poll_limit_ms: 90_000)
+    fetch_name = authed_fetch ? "authedFetch" : "fetch"
 
     caller_js =
       caller_alive ? "window.tmUsernameRenameCaller = { onProgress: function (l) { calls.push(['progress', l]); } };" : ""
@@ -93,15 +73,32 @@ class UsernameRenameIntentJsTest < ActiveSupport::TestCase
     full = <<~JS
       global.window = global;
       var calls = [];
-      // The document both transports run against: <body data-solana-rpc-url> is
-      // in layouts/application, so it is present on the callback page too.
+      var statuses = #{statuses.to_json};
       global.document = {
-        body: { dataset: { solanaRpcUrl: 'https://rpc.test' } },
+        body: { dataset: {} },
         // csrf_meta: nil is a document served WITHOUT csrf_meta_tags — which the
         // e2e server actually is, because it disables forgery protection.
         querySelector: function (sel) { return #{csrf_meta.nil? ? 'null' : "(sel.indexOf('csrf') !== -1 ? { content: #{csrf_meta.to_json} } : null)"}; }
       };
-      #{fetch_js}
+      function respond(status, body) {
+        return Promise.resolve({ status: status, ok: status >= 200 && status < 300,
+                                 json: function () { return Promise.resolve(body); } });
+      }
+      window.#{fetch_name} = function (u, o) {
+        calls.push(['fetch', u, o]);
+        if (u === '/account/relay_username') return respond(#{relay_status}, #{relay.to_json});
+        if (u === '/account/username_status') {
+          return respond(200, statuses.length > 1 ? statuses.shift() : statuses[0]);
+        }
+        if (#{finalize_status} === 401) {
+          return #{authed_fetch ? 'Promise.resolve(null)' : 'respond(401, {})'};
+        }
+        return respond(#{finalize_status}, #{finalize_body.to_json});
+      };
+      window.tmUsernameRenameRelayUrl = '/account/relay_username';
+      window.tmUsernameRenameStatusUrl = '/account/username_status';
+      window.tmRenamePollIntervalMs = 1;
+      window.tmRenamePollLimitMs = #{poll_limit_ms};
       // The gem's codec, stubbed at its PUBLIC surface only — base58 itself has
       // its own suite in solana-studio. What is under test here is whether these
       // handlers convert in the right DIRECTION at each end.
@@ -109,18 +106,8 @@ class UsernameRenameIntentJsTest < ActiveSupport::TestCase
         encode: function (bytes) { return 'B58<' + Array.from(bytes).join(',') + '>'; },
         decode: function (s) { return new Uint8Array(String(s).replace(/^B58</, '').replace(/>$/, '').split(',').map(Number)); }
       } } };
-      // web3.js, at the one method complete() reaches. A real Connection is not
-      // what is being tested; WHETHER a broadcast happens at all is.
-      global.solanaWeb3 = { Connection: function (url, commitment) {
-        calls.push(['connection', url, commitment]);
-        this.sendRawTransaction = function (bytes, opts) {
-          calls.push(['send', Array.from(bytes).join(','), opts]);
-          return Promise.resolve('SENT_SIG');
-        };
-      } };
       console.log = function () {};
       #{handlers_source}
-      #{poll_js}
       #{caller_js}
       var RESULT;
       (async function () {
@@ -134,6 +121,14 @@ class UsernameRenameIntentJsTest < ActiveSupport::TestCase
     stdout, stderr, status = Open3.capture3("node", "--eval", full)
     assert status.success?, "node failed: #{stderr}"
     JSON.parse(stdout)
+  end
+
+  def posts(result, url)
+    result["calls"].select { |c| c.first == "fetch" && c[1] == url }
+  end
+
+  def body_of(call)
+    JSON.parse(call[2]["body"])
   end
 
   # --- prepare -------------------------------------------------------------
@@ -185,35 +180,113 @@ class UsernameRenameIntentJsTest < ActiveSupport::TestCase
     "window.tmCompleteUsernameRename(#{ctx}, #{payload}, { transaction: 'B58<1,2,3>' })"
   end
 
-  test "app-broadcasts: the app sends the bytes and waits for the chain" do
+  test "app-broadcasts: the SERVER sends the bytes; the page hands them over untouched" do
     # Every desktop rename and every Phantom mobile rename lands here.
     result = run_js(complete_call(strategy: "app-broadcasts", signed: "B58<9,8,7>"))
 
     assert result["ok"], result["message"]
-    assert_equal "SENT_SIG", result["value"]["proof"]
+    assert_equal "SERVER_SIG", result["value"]["proof"], "the proof is the signature the server names"
 
-    kinds = result["calls"].map(&:first)
-    assert_includes kinds, "send", "app-broadcasts means the APP owns the broadcast"
-    assert_includes kinds, "poll", "a proof is only opaque-proof once it is confirmed"
-
-    send_call = result["calls"].find { |c| c.first == "send" }
-    assert_equal "9,8,7", send_call[1], "the base58 the wallet returned must be decoded before sending"
-    assert_equal "https://rpc.test", result["calls"].find { |c| c.first == "connection" }[1]
+    relay = posts(result, "/account/relay_username")
+    assert_equal 1, relay.length, "one relay per rename"
+    assert_equal({ "token" => "TOK", "signed_tx" => "B58<9,8,7>", "encoding" => "base58" }, body_of(relay.first),
+                 "the wallet's base58 goes up as the wallet returned it; the server decodes and judges it")
+    assert_equal "CSRF", relay.first[2]["headers"]["X-CSRF-Token"]
   end
 
-  test "wallet-broadcasts: the app sends nothing and trusts the wallet's signature" do
+  test "wallet-broadcasts: the page reports the wallet's signature and the server sends nothing" do
     # Solflare and Backpack take signAndSendTransaction on the redirect
-    # transport. Re-sending here would be a duplicate broadcast for a signature
-    # already in hand.
+    # transport. The relay carries no bytes, so there is nothing to re-send.
     result = run_js(complete_call(strategy: "wallet-broadcasts", signature: "WALLET_SIG"))
 
     assert result["ok"], result["message"]
-    assert_equal "WALLET_SIG", result["value"]["proof"]
+    relay = posts(result, "/account/relay_username")
+    assert_equal({ "token" => "TOK", "signature" => "WALLET_SIG" }, body_of(relay.first))
+    refute body_of(relay.first).key?("signed_tx")
+  end
 
-    kinds = result["calls"].map(&:first)
-    refute_includes kinds, "send", "the wallet already broadcast this — sending again is a duplicate"
-    refute_includes kinds, "connection", "no Connection is needed when nothing is being sent"
-    assert_includes kinds, "poll", "the proof still has to be confirmed before confirm_username verifies it"
+  test "every request these handlers make goes to the app: no Solana RPC call" do
+    # THE DEFECT THIS FILE NOW GUARDS. The page used to build a web3.js
+    # Connection on the URL the layout handed it and call sendRawTransaction and
+    # getSignatureStatuses itself. On mainnet that endpoint answers 403 to a
+    # browser. The world above has no solanaWeb3 and no RPC URL, so a handler
+    # that reached for either would have thrown already; this asserts the
+    # positive half, on both strategies and both documents.
+    [
+      run_js(complete_call(strategy: "app-broadcasts", signed: "B58<1,2,3>")),
+      run_js(complete_call(strategy: "wallet-broadcasts", signature: "SIG"), authed_fetch: false),
+      run_js(complete_call(strategy: "app-broadcasts", signed: "B58<1,2,3>"), caller_alive: true,
+             statuses: [{ "state" => "pending" }, { "state" => "pending" }, { "state" => "confirmed", "signature" => "S" }])
+    ].each do |result|
+      assert result["ok"], result["message"]
+      urls = result["calls"].select { |c| c.first == "fetch" }.map { |c| c[1] }
+      assert urls.any?
+      assert urls.all? { |u| u.start_with?("/account/") }, "a request left the app: #{urls.inspect}"
+      refute(urls.any? { |u| u.match?(/https?:|solana|rpc/i) })
+    end
+  end
+
+  # --- complete: the confirmation wait -------------------------------------
+
+  test "pending asks the server again until the chain confirms" do
+    result = run_js(complete_call(strategy: "app-broadcasts", signed: "B58<1,2,3>"),
+                    statuses: [{ "state" => "pending" }, { "state" => "pending" },
+                               { "state" => "confirmed", "signature" => "LANDED_SIG" }])
+
+    assert result["ok"], result["message"]
+    assert_equal "LANDED_SIG", result["value"]["proof"]
+    status = posts(result, "/account/username_status")
+    assert_equal 3, status.length
+    assert_equal({ "token" => "TOK" }, body_of(status.first), "the poll names the rename by its token and nothing else")
+  end
+
+  test "a relay that already answers confirmed is not polled" do
+    result = run_js(complete_call(strategy: "wallet-broadcasts", signature: "SIG"),
+                    relay: { "status" => "ok", "state" => "confirmed", "signature" => "SIG" })
+
+    assert result["ok"], result["message"]
+    assert_empty posts(result, "/account/username_status")
+  end
+
+  test "failed is terminal: the page says so and does not finalize" do
+    result = run_js(complete_call(strategy: "app-broadcasts", signed: "B58<1,2,3>"),
+                    statuses: [{ "state" => "failed", "message" => "Solana refused this rename, so your name did not change. Please try again." }])
+
+    refute result["ok"]
+    assert_match(/refused this rename/, result["message"])
+    assert_empty posts(result, "/account/confirm_username"), "a failed rename must never be posted as a proof"
+  end
+
+  test "expired is terminal: the page says so and does not finalize" do
+    result = run_js(complete_call(strategy: "app-broadcasts", signed: "B58<1,2,3>"),
+                    statuses: [{ "state" => "pending" }, { "state" => "expired", "message" => "The rename was not sent in time, so your name did not change. Please try again." }])
+
+    refute result["ok"]
+    assert_match(/not sent in time/, result["message"])
+    assert_empty posts(result, "/account/confirm_username")
+  end
+
+  test "a relay the server refuses surfaces the server's sentence and nothing is polled" do
+    result = run_js(complete_call(strategy: "app-broadcasts", signed: "B58<1,2,3>"), relay_status: 422,
+                    relay: { "status" => "error", "state" => "refused",
+                             "message" => "That transaction did not match your rename, so it was not sent. Please start the rename again." })
+
+    refute result["ok"]
+    assert_match(/did not match your rename/, result["message"])
+    assert_empty posts(result, "/account/username_status")
+  end
+
+  test "the deadline tells the user the rename will still land, and not to retry" do
+    # A rename that outlives this page's patience is finished by the server's
+    # reconciler, so the old "check the explorer" was both wrong and the reason
+    # people renamed twice.
+    result = run_js(complete_call(strategy: "app-broadcasts", signed: "B58<1,2,3>"),
+                    statuses: [{ "state" => "pending" }], poll_limit_ms: 30)
+
+    refute result["ok"]
+    assert_match(/still confirming/, result["message"])
+    assert_match(/no need to try again/, result["message"])
+    assert_empty posts(result, "/account/confirm_username")
   end
 
   test "wallet-broadcasts with no signature is refused rather than posted empty" do
@@ -233,14 +306,14 @@ class UsernameRenameIntentJsTest < ActiveSupport::TestCase
   test "the branch is on the declared strategy, not on which field is populated" do
     # THE BUG THIS PINS. A redirect signTransaction response can carry BOTH a
     # signature and the bytes. Sniffing for `result.signature` would read that as
-    # a completed broadcast and skip the send, leaving a signed transaction that
-    # never reaches the chain — and confirm_username would then fail TxVerifier
-    # on a signature for a transaction nobody submitted.
+    # a completed broadcast and never hand the bytes to the server, leaving a
+    # signed transaction that never reaches the chain.
     result = run_js(complete_call(strategy: "app-broadcasts", signature: "DECOY", signed: "B58<4,5,6>"))
 
     assert result["ok"], result["message"]
-    assert_equal "SENT_SIG", result["value"]["proof"], "app-broadcasts must send, even with a signature present"
-    assert_includes result["calls"].map(&:first), "send"
+    relay = body_of(posts(result, "/account/relay_username").first)
+    assert_equal "B58<4,5,6>", relay["signed_tx"], "app-broadcasts must relay the bytes, even with a signature present"
+    refute relay.key?("signature")
   end
 
   # --- complete: who posts the finalize ------------------------------------
@@ -253,10 +326,9 @@ class UsernameRenameIntentJsTest < ActiveSupport::TestCase
                     caller_alive: false)
 
     assert result["ok"], result["message"]
-    post = result["calls"].find { |c| c.first == "fetch" }
+    post = posts(result, "/account/confirm_username").first
     assert post, "the callback document must post the finalize"
-    assert_equal "/account/confirm_username", post[1]
-    assert_equal({ "token" => "TOK", "proof" => "SENT_SIG" }, JSON.parse(post[2]["body"]))
+    assert_equal({ "token" => "TOK", "proof" => "SERVER_SIG" }, body_of(post))
     assert_equal "CSRF", post[2]["headers"]["X-CSRF-Token"],
                  "this document's own meta tag is the PRIMARY source — it cannot be stale"
 
@@ -272,10 +344,10 @@ class UsernameRenameIntentJsTest < ActiveSupport::TestCase
                     caller_alive: true)
 
     assert result["ok"], result["message"]
-    assert_equal "SENT_SIG", result["value"]["proof"]
+    assert_equal "SERVER_SIG", result["value"]["proof"]
     assert_nil result["value"]["redirect"], "the inline path is not navigating anywhere — the modal is still open"
-    refute_includes result["calls"].map(&:first), "fetch",
-                    "the engine posts confirm_username on this transport; doing it here too confirms twice"
+    assert_empty posts(result, "/account/confirm_username"),
+                 "the engine posts confirm_username on this transport; doing it here too confirms twice"
   end
 
   test "the inline transport still gets its progress copy" do
@@ -307,27 +379,24 @@ class UsernameRenameIntentJsTest < ActiveSupport::TestCase
 
   # --- complete: the callback document, with nothing loaded ----------------
 
-  test "complete runs on a document with NEITHER authedFetch NOR pollConfirmation" do
+  test "complete runs on a document with no authedFetch and no importmap module at all" do
     # THE REGRESSION THIS FILE EXISTS FOR, and it is the exact incident shape the
-    # contest-entry flow already paid for once. Both helpers ship in the DEFERRED
+    # contest-entry flow already paid for once. authedFetch ships in the DEFERRED
     # importmap module solana_utils.js, and studio-engine's phantom_callback view
     # dispatches from a bare inline script during body parse — so on the ONE
-    # document complete() actually runs on, neither exists. A direct call to
-    # either throws a TypeError after the user has approved in their wallet and
-    # after resume() consumed the journal, leaving nothing to retry.
+    # document complete() actually runs on, it does not exist. A direct call
+    # throws a TypeError after the user has approved in their wallet and after
+    # resume() consumed the journal, leaving nothing to retry. The relay, the
+    # status poll and the finalize all go through plain fetch here.
     result = run_js(complete_call(strategy: "wallet-broadcasts", signature: "SIG"),
-                    authed_fetch: false, poll: false)
+                    authed_fetch: false, statuses: [{ "state" => "pending" }, { "state" => "confirmed", "signature" => "SIG" }])
 
     assert result["ok"], result["message"]
     assert_equal "SIG", result["value"]["proof"]
     assert_equal "/account", result["value"]["redirect"]
-
-    kinds = result["calls"].map(&:first)
-    assert_includes kinds, "rpc", "the fallback poll must reach the RPC endpoint itself"
-    rpc = result["calls"].find { |c| c.first == "rpc" }
-    assert_equal "getSignatureStatuses", rpc[2]
-    assert_equal "https://rpc.test", rpc[1]
-    assert_includes kinds, "fetch", "and the finalize must still be posted through plain fetch"
+    assert_equal 1, posts(result, "/account/relay_username").length
+    assert_equal 2, posts(result, "/account/username_status").length
+    assert_equal 1, posts(result, "/account/confirm_username").length
   end
 
   test "a 401 on the callback document rejects rather than reporting a saved rename" do
@@ -353,8 +422,9 @@ class UsernameRenameIntentJsTest < ActiveSupport::TestCase
     result = run_js(complete_call(strategy: "wallet-broadcasts", signature: "SIG"), csrf_meta: nil)
 
     assert result["ok"], result["message"]
-    post = result["calls"].find { |c| c.first == "fetch" }
-    assert_equal "CTX_CSRF", post[2]["headers"]["X-CSRF-Token"]
+    result["calls"].select { |c| c.first == "fetch" }.each do |post|
+      assert_equal "CTX_CSRF", post[2]["headers"]["X-CSRF-Token"], "#{post[1]} went out without the journalled token"
+    end
   end
 
   test "with neither source the header is empty rather than the string undefined" do
