@@ -147,12 +147,19 @@ class PendingTransaction < ApplicationRecord
   # row (the partial unique index on tx_signature). That is the correct answer
   # and it happens HERE, before the send: the claim is not taken, so nothing is
   # stranded and nothing is broadcast twice.
-  def claim_for_broadcast!(signature)
+  #
+  # `last_valid_block_height` is the CEILING on the block height this wire can
+  # land in (OnchainSendVerdict.blockhash_ceiling), when the caller has read
+  # one. A row built with one keeps it (a rename records it at its build). A
+  # claim that brings none leaves the column as it is; the first verdict read
+  # fills an empty one in (#record_send_ceiling!). #rewind_broadcast! clears
+  # it, so a rebuilt wire never inherits the ceiling of the wire before it.
+  def claim_for_broadcast!(signature, last_valid_block_height: nil)
     raise ArgumentError, "a broadcast claim must name the signature it is about to send" if signature.blank?
 
-    won = self.class.where(id: id, status: "pending")
-                    .update_all(status: "submitted", tx_signature: signature,
-                                broadcast_at: Time.current, updated_at: Time.current) == 1
+    stamp = { status: "submitted", tx_signature: signature, broadcast_at: Time.current, updated_at: Time.current }
+    stamp[:last_valid_block_height] = last_valid_block_height if last_valid_block_height
+    won = self.class.where(id: id, status: "pending").update_all(stamp) == 1
     reload
     won
   end
@@ -179,9 +186,78 @@ class PendingTransaction < ApplicationRecord
 
     won = self.class.where(id: id, status: "submitted", tx_signature: signature)
                     .update_all(status: "pending", tx_signature: nil, broadcast_at: nil,
-                                updated_at: Time.current) == 1
+                                last_valid_block_height: nil, updated_at: Time.current) == 1
     reload
     won
+  end
+
+  # ── WHAT BOUNDS THIS ROW'S WIRE (OnchainSendVerdict) ────────────────────
+  #
+  # A recent-blockhash wire is bounded by a block height, held in
+  # `last_valid_block_height`. A wire anchored on a durable nonce is not: it
+  # can land for as long as its nonce holds the value it was built on, so no
+  # height is read for it and none is recorded. It is dead when the nonce has
+  # moved on (#send_expiry_proof).
+
+  # The nonce this row's wire is anchored on ({ account:, value: }), or nil
+  # for a recent-blockhash wire. Two builders write it: a nonce-anchored
+  # settle (`durable_nonce`) and the authority console (`console_nonce`).
+  def send_nonce
+    meta = parsed_metadata
+    if (settle = meta["durable_nonce"].presence)
+      { account: settle["account"] || settle["pubkey"], value: settle["value"] }
+    elsif (console = meta["console_nonce"].presence)
+      { account: console["pubkey"], value: console["value"] }
+    end
+  end
+
+  def send_last_valid_block_height
+    send_nonce ? nil : last_valid_block_height
+  end
+
+  def send_ceiling_recordable?
+    send_nonce.nil?
+  end
+
+  # Guarded on the status and the signature the row holds now, so a ceiling
+  # can only attach to the wire it was read for.
+  def record_send_ceiling!(height)
+    return false if height.nil? || !send_ceiling_recordable?
+
+    won = self.class.where(id: id, status: status, tx_signature: tx_signature, last_valid_block_height: nil)
+                    .update_all(last_valid_block_height: height) == 1
+    if won
+      self.last_valid_block_height = height
+      clear_attribute_changes([:last_valid_block_height])
+    end
+    won
+  end
+
+  # A nonce wire is dead once its nonce account, read at `finalized`, holds a
+  # value other than the one the wire was built on: either this wire spent it
+  # (and the status read that follows shows the landing) or another
+  # transaction did (and this wire can never land). An account that cannot be
+  # read, or is not initialized, proves nothing.
+  #
+  # NOR DOES AN ACCOUNT THE SYSTEM PROGRAM DOES NOT OWN. Only the System
+  # Program writes a nonce account, so only an account it owns is one. Bytes
+  # at that address under any other owner are somebody else's layout, and a
+  # "different nonce" parsed out of them would be a death proof made of
+  # arbitrary data. A reply that names no owner is refused the same way: a
+  # rewind needs the proof, and the lack of one only waits.
+  def send_expiry_proof(client)
+    nonce = send_nonce
+    return super unless nonce
+    return {} if nonce[:account].blank? || nonce[:value].blank?
+
+    value = client.get_account_info(nonce[:account], commitment: OnchainSendVerdict::DEATH_COMMITMENT)&.dig("value")
+    return {} unless value.is_a?(Hash) && value["owner"] == Solana::ConsoleNonce::SYSTEM_PROGRAM_B58
+
+    data = value.dig("data", 0)
+    return {} if data.blank?
+
+    account = Solana::NonceAccount.parse(Base64.decode64(data).b)
+    account.initialized? && account.nonce != nonce[:value] ? { nonce_advanced: true } : {}
   end
 
   # BROADCAST, VERDICT NOT YET IN. The normal post-claim state: the row names
@@ -213,16 +289,26 @@ class PendingTransaction < ApplicationRecord
   #   :landed       — left alone HERE. The caller still owes the OPSEC-010/011
   #                   verification before any DB state flips; this method has
   #                   no cosigner context and must not confirm on its own.
-  #   :failed       — landed WITH an on-chain error. Definitive: the treasury
-  #                   did not move. Rewound, so the operator can rebuild.
-  #                   This is the case Solana::TxVerifier cannot record — it
-  #                   refuses anything carrying meta.err — which is why the
-  #                   door is here and not on `#confirm`.
-  #   :never_landed — absent from a history-searched lookup, past the blockhash
-  #                   window. Rewound.
-  #   :ambiguous    — still landable, or the RPC is lagging. NOTHING CHANGES.
-  #                   The row stays claimed and un-rebuildable, which is the
-  #                   entire point: a rewind here is a double-send.
+  #   :failed       — landed WITH an on-chain error, at confirmed or finalized.
+  #                   Definitive: the treasury did not move. Rewound, so the
+  #                   operator can rebuild. This is the case
+  #                   Solana::TxVerifier cannot record — it refuses anything
+  #                   carrying meta.err — which is why the door is here and
+  #                   not on `#confirm`.
+  #   :never_landed — absent from a history-searched lookup, past the floor,
+  #                   and the chain says the wire is dead: the finalized block
+  #                   height is past the row's ceiling, or its nonce has moved
+  #                   on. Rewound.
+  #   :ambiguous    — still landable, an error not yet final, a block height
+  #                   that could not be read, or the RPC is lagging. NOTHING
+  #                   CHANGES. The row stays claimed and un-rebuildable, which
+  #                   is the entire point: a rewind here is a double-send.
+  #
+  # THE PROOF IS READ HERE (OnchainSendVerdict#chain_send_verdict), through the
+  # vault's client: the height or the nonce first, then the status a second
+  # time. A caller that has ALREADY proved a nonce wire dead in that order (the
+  # authority console advances its own nonce, then reads the status again)
+  # passes `nonce_advanced: true` and nothing more is read.
   #
   # A settle_contest row rewinds on neither verdict until its contest account
   # allows it (#settle_rewind_hold), which answers in the verdict's place:
@@ -232,20 +318,40 @@ class PendingTransaction < ApplicationRecord
   #   :rewind_held     — the account is absent, reads anything else, or could
   #                      not be read. NOTHING CHANGES.
   #
-  # Returns the verdict so the caller can tell the operator what it did.
-  def reconcile_broadcast!(status, now: Time.current, vault: nil)
-    verdict = send_verdict(status, now: now)
+  # Returns the verdict so the caller can tell the operator what it did. The
+  # status that verdict was judged on is #broadcast_judgment afterwards: a
+  # caller that goes on to act on what the chain said reads it from there,
+  # never from the status it passed in, which the second read may have
+  # superseded.
+  attr_reader :broadcast_judgment
+
+  def reconcile_broadcast!(status, now: Time.current, vault: nil, nonce_advanced: false)
+    # The signature is read ONCE, before any chain read, and every act below
+    # names it: the rewind is conditional on the row still holding it.
+    signature = tx_signature
+    judged =
+      if nonce_advanced || status
+        OnchainSendVerdict::Judgment.new(send_verdict(status, nonce_advanced: nonce_advanced, now: now), status)
+      else
+        vault ||= Solana::Vault.new
+        judge_send(status, client: vault.client, now: now) do
+          vault.client.confirm_transaction(signature).dig("value", 0)
+        end
+      end
+    @broadcast_judgment = judged
+    verdict = judged.verdict
     return verdict unless %i[failed never_landed].include?(verdict)
 
     held = settle_rewind_hold(vault)
     return held if held
 
-    signature = tx_signature
     case verdict
     when :failed
+      # The error is the judged status's own. The verdict can come from the
+      # SECOND read, with the caller's `status` nil (OnchainSendVerdict::Judgment).
       Rails.logger.warn("[treasury][reconcile] #{slug} tx failed on chain " \
-                        "err=#{status['err'].inspect} sig=#{signature} — rewound for a rebuild")
-      note_settlement_failure!(self.class.settle_failed_message(signature, status["err"])) if rewind_broadcast!(signature)
+                        "err=#{judged.err.inspect} sig=#{signature} — rewound for a rebuild")
+      note_settlement_failure!(self.class.settle_failed_message(signature, judged.err)) if rewind_broadcast!(signature)
     when :never_landed
       Rails.logger.warn("[treasury][reconcile] #{slug} sig=#{signature} never landed " \
                         "(blockhash window lapsed) — rewound for a rebuild")

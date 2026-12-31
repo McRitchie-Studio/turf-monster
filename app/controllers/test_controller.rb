@@ -418,6 +418,8 @@ class TestController < ApplicationController
   # It installs a live cache store, as #warm_entry_tokens does and for the same
   # reason; #reseed restores the configured one.
   def stage_reserves
+    return head :forbidden unless Rails.env.test? || Rails.env.development?
+
     require Rails.root.join("test/support/reserve_fixtures").to_s
     Rails.cache = ActiveSupport::Cache::MemoryStore.new if Rails.cache.is_a?(ActiveSupport::Cache::NullStore)
 
@@ -503,7 +505,14 @@ class TestController < ApplicationController
     end
   end
 
+  #
+  # GUARDED AT THE REQUEST, like #grant_web3_wallet and its siblings: the
+  # route is drawn `unless Rails.env.production?`, which admits a staging or
+  # review-app dyno, and this action replaces the chain client and seats
+  # wallets in the signer list for the whole process, with no sign-in.
   def stage_operator_chain
+    return head :forbidden unless Rails.env.test? || Rails.env.development?
+
     require Rails.root.join("test/support/relay_stub_client").to_s
     self.class.unstage_operator_chain!
     return render json: { ok: true, staged: false } if params[:chain] == "off"
@@ -542,6 +551,8 @@ class TestController < ApplicationController
   # wire the SERVER sent, and how often it simulated and read a status.
   # #retune_operator_chain changes the staged answers and keeps this record.
   def operator_chain_calls
+    return head :forbidden unless Rails.env.test? || Rails.env.development?
+
     staged = self.class.staged_operator_chain
     return render json: { staged: false } unless staged
 
@@ -553,6 +564,8 @@ class TestController < ApplicationController
   # Change what the staged chain answers WITHOUT replacing it, so a spec can
   # watch one transaction go from unconfirmed to its final state.
   def retune_operator_chain
+    return head :forbidden unless Rails.env.test? || Rails.env.development?
+
     staged = self.class.staged_operator_chain
     return render json: { error: "no staged chain" }, status: :unprocessable_entity unless staged
 

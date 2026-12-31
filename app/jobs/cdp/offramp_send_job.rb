@@ -152,8 +152,11 @@ module Cdp
       )
 
       # Durably persist the signature BEFORE the broadcast attempt completes —
-      # everything after this line is recoverable via the verify path.
-      unless ramp.mark_sending!(built[:signature])
+      # everything after this line is recoverable via the verify path. The
+      # ceiling on the block height this wire can land in goes in the same
+      # write (nil when the height cannot be read; the verify path fills it).
+      ceiling = OnchainSendVerdict.blockhash_ceiling(vault.client)
+      unless ramp.mark_sending!(built[:signature], last_valid_block_height: ceiling)
         return refuse(ramp, "state changed before send (now #{ramp.reload.status})")
       end
 
@@ -173,41 +176,71 @@ module Cdp
     # ── Verify-before-retry ──────────────────────────────────────────────────
 
     def verify_pending_send(ramp)
-      status = vault.client.confirm_transaction(ramp.sent_signature).dig("value", 0)
+      signature = ramp.sent_signature
+      status = vault.client.confirm_transaction(signature).dig("value", 0)
 
       # The verdict itself is CdpRampTransaction#send_verdict — shared with
       # Cdp::OfframpSendsController#cosign, which rewinds on the same answer.
       # This method still owns what to DO with it (log, reschedule, re-enqueue).
-      case ramp.send_verdict(status)
+      # #chain_send_verdict reads the finalized block height and then the
+      # status again before it will answer :never_landed.
+      #
+      # EVERYTHING BELOW NAMES `signature`, the one loaded before the reads.
+      # Two confirm_send POSTs leave two of these verify chains on one row,
+      # and this run can be on the network while the other rewinds the dead
+      # send and the retry claims a new one. The verdict here is about
+      # `signature` and nothing else, so each write is conditional on the row
+      # still holding it, and the retry is queued only by the run whose
+      # rewind WON. A run that lost changes nothing and queues nothing: the
+      # winner's chain owns the row.
+      judged = ramp.judge_send(status, client: vault.client) do
+        vault.client.confirm_transaction(signature).dig("value", 0)
+      end
+      case judged.verdict
       when :landed
-        ramp.mark_sent!
-        Rails.logger.info("[cdp][send] #{ramp.partner_user_ref} confirmed on-chain sig=#{ramp.sent_signature} — sent")
+        if ramp.mark_sent!(signature)
+          Rails.logger.info("[cdp][send] #{ramp.partner_user_ref} confirmed on-chain sig=#{signature} — sent")
+        else
+          stood_down(ramp, signature, "landed")
+        end
       when :failed
         # DEFINITIVE on-chain failure — funds did not move. Safe to clear and
         # rebuild; the fresh attempt re-runs every guard (deadline, freshness,
-        # balance, destination).
-        Rails.logger.warn("[cdp][send] #{ramp.partner_user_ref} tx failed on-chain " \
-                          "err=#{status['err'].inspect} sig=#{ramp.sent_signature} — resetting for a re-guarded attempt")
-        ramp.reset_failed_send!
-        self.class.perform_later(ramp_id: ramp.id)
+        # balance, destination). The error is the judged status's own: the
+        # verdict can come from the second read while `status` is nil.
+        rewind_and_retry(ramp, signature, "tx failed on-chain err=#{judged.err.inspect}")
       when :never_landed
-        # Absent from getSignatureStatuses (searchTransactionHistory) long
-        # after the blockhash window — the tx can never land. Verified-dead,
-        # not a blind retry.
-        Rails.logger.warn("[cdp][send] #{ramp.partner_user_ref} sig=#{ramp.sent_signature} never landed " \
-                          "(blockhash window lapsed) — resetting for a re-guarded attempt")
-        ramp.reset_failed_send!
-        self.class.perform_later(ramp_id: ramp.id)
+        # Absent from getSignatureStatuses (searchTransactionHistory), and the
+        # finalized block height is past the send's last valid height — the tx
+        # can never land. Verified-dead, not a blind retry.
+        rewind_and_retry(ramp, signature, "never landed (past its last valid block height)")
       else # :ambiguous
         if verify_window_open?(ramp)
           # Ambiguous (in flight / RPC lag) — never resend; check again shortly.
-          Rails.logger.info("[cdp][send] #{ramp.partner_user_ref} sig=#{ramp.sent_signature} still ambiguous — re-verifying in #{CONFIRM_WAIT.inspect}")
+          Rails.logger.info("[cdp][send] #{ramp.partner_user_ref} sig=#{signature} still ambiguous — re-verifying in #{CONFIRM_WAIT.inspect}")
           schedule_verify(ramp)
         else
-          Rails.logger.warn("[cdp][send] #{ramp.partner_user_ref} sig=#{ramp.sent_signature} unresolved past " \
+          Rails.logger.warn("[cdp][send] #{ramp.partner_user_ref} sig=#{signature} unresolved past " \
                             "deadline+grace — leaving :sending for the sweep/operator")
         end
       end
+    end
+
+    # Rewind the send this run proved dead, and queue the re-guarded attempt
+    # ONLY when the rewind won (CdpRampTransaction#reset_failed_send!).
+    def rewind_and_retry(ramp, signature, reason)
+      return stood_down(ramp, signature, reason) unless ramp.reset_failed_send!(signature)
+
+      Rails.logger.warn("[cdp][send] #{ramp.partner_user_ref} sig=#{signature} #{reason} — reset for a re-guarded attempt")
+      self.class.perform_later(ramp_id: ramp.id)
+    end
+
+    # The row no longer holds the signature this run judged: another run
+    # acted first. Nothing is written and nothing is queued.
+    def stood_down(ramp, signature, reason)
+      Rails.logger.info("[cdp][send] #{ramp.partner_user_ref} sig=#{signature} #{reason}, but the row has moved on " \
+                        "(now #{ramp.status}, sig=#{ramp.sent_signature.inspect}) — standing down")
+      nil
     end
 
     # MOVED TO CdpRampTransaction#blockhash_lapsed? (phantom-cashout-needs-sol),

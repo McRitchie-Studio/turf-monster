@@ -191,6 +191,23 @@ module Solana
       [false, nil]
     end
 
+    # The second status read a verdict makes after it has read the proof that
+    # a wire is dead (OnchainSendVerdict#chain_send_verdict). The value, or a
+    # raise when the read failed: an unread status must end that verdict
+    # :ambiguous, never "absent".
+    def reread_status(signature)
+      read, status = read_status(signature)
+      raise OnchainSendVerdict::Unread, "status unread" unless read
+
+      status
+    end
+
+    # The client the reads above go through, for a caller that must read the
+    # block height from the same provider.
+    def chain_client
+      client
+    end
+
     private
 
     def client

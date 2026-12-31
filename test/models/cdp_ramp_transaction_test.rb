@@ -204,6 +204,129 @@ class CdpRampTransactionTest < ActiveSupport::TestCase
     assert sent.sent?
   end
 
+  # ── EVERY SEND WRITE IS CONDITIONAL ON THE ROW IT JUDGED ──────────────────
+  #
+  # Each test holds a STALE object: loaded before a rival moved the row. The
+  # object's own attributes still pass the old in-memory guards, so only a
+  # WHERE clause on the row itself can refuse the write.
+
+  def stale_and_rival(**attrs)
+    ramp = build_ramp(direction: "offramp", **attrs).tap(&:save!)
+    [ramp, CdpRampTransaction.find(ramp.id)]
+  end
+
+  def assert_row(ramp, status:, signature:)
+    row = CdpRampTransaction.find(ramp.id)
+    assert_equal [status, signature], [row.status, row.sent_signature]
+  end
+
+  test "reset_failed_send! rewinds only the signature it was given, and reports a lost rewind" do
+    stale, rival = stale_and_rival(status: "sending", sent_signature: "SigA", broadcast_at: 6.minutes.ago,
+                                   last_valid_block_height: 1_000)
+    assert rival.reset_failed_send!("SigA")
+    assert rival.mark_sending!("SigB", last_valid_block_height: 2_000)
+
+    assert_not stale.reset_failed_send!("SigA"), "SigA is no longer the row's send"
+    assert_row stale, status: "sending", signature: "SigB"
+    assert_equal "SigB", stale.sent_signature, "a lost write reloads the object"
+    assert_equal 2_000, stale.last_valid_block_height
+
+    assert_not rival.reset_failed_send!("SigA"), "naming the wrong signature rewinds nothing"
+    assert_not rival.reset_failed_send!(nil)
+    assert_row stale, status: "sending", signature: "SigB"
+  end
+
+  test "mark_sending! claims only a row that is still cdp_created: one of two stale claimants wins" do
+    stale, rival = stale_and_rival(status: "cdp_created")
+
+    assert rival.mark_sending!("SigA", last_valid_block_height: 1_000)
+    assert_not stale.mark_sending!("SigB", last_valid_block_height: 2_000), "the row was claimed after this object loaded"
+    assert_row stale, status: "sending", signature: "SigA"
+    assert_equal 1_000, CdpRampTransaction.find(stale.id).last_valid_block_height
+  end
+
+  test "mark_sending! does not claim a row that reached a terminal state after it loaded" do
+    stale, rival = stale_and_rival(status: "cdp_created")
+    assert rival.mark_expired!
+
+    assert_not stale.mark_sending!("SigLate")
+    assert_row stale, status: "expired", signature: nil
+  end
+
+  test "mark_sent! records a landing only on the row that still names the signature it holds" do
+    stale, rival = stale_and_rival(status: "sending", sent_signature: "SigA", broadcast_at: 6.minutes.ago)
+    rival.reset_failed_send!("SigA")
+    rival.mark_sending!("SigB")
+
+    assert_not stale.mark_sent!("SigA")
+    assert_row stale, status: "sending", signature: "SigB"
+
+    stale_blank = CdpRampTransaction.find(stale.id)
+    rival.reset_failed_send!("SigB")
+    assert_not stale_blank.mark_sent!, "nor with no signature named: the object's own is the condition"
+    assert_row stale, status: "cdp_created", signature: nil
+  end
+
+  test "rearm_after_failed_send! counts one failed landing once, and only for the signature given" do
+    stale, rival = stale_and_rival(status: "sending", sent_signature: "SigA", broadcast_at: 6.minutes.ago)
+
+    assert_equal :rearmed, rival.rearm_after_failed_send!("SigA")
+    assert_not stale.rearm_after_failed_send!("SigA"), "the same landing is not counted twice"
+    assert_equal 1, CdpRampTransaction.find(stale.id).failed_send_count
+
+    rival.mark_sending!("SigB")
+    assert_not CdpRampTransaction.find(stale.id).rearm_after_failed_send!("SigA"), "SigB did not fail"
+    assert_row stale, status: "sending", signature: "SigB"
+    assert_equal 1, CdpRampTransaction.find(stale.id).failed_send_count
+  end
+
+  # The poll's and the return page's transitions, on the same footing. The
+  # dangerous one is a stale pre-CDP object writing cdp_created (or returned)
+  # over a row whose transfer is already out: the next send job would build
+  # a second transfer.
+  test "mark_cdp_created! does not write cdp_created over a row a send has already claimed" do
+    stale, rival = stale_and_rival(status: "returned")
+    assert rival.mark_cdp_created!
+    assert rival.mark_sending!("SigA")
+
+    assert_not stale.mark_cdp_created!
+    assert_row stale, status: "sending", signature: "SigA"
+  end
+
+  test "mark_returned! stamps the return on a stale object without moving a row that is further along" do
+    stale, rival = stale_and_rival(status: "token_minted")
+    rival.mark_cdp_created!
+    rival.mark_sending!("SigA")
+
+    assert stale.mark_returned!
+    assert_row stale, status: "sending", signature: "SigA"
+    assert CdpRampTransaction.find(stale.id).returned_at.present?, "the return itself is still recorded"
+
+    first = CdpRampTransaction.find(stale.id).returned_at
+    travel 1.minute do
+      CdpRampTransaction.find(stale.id).mark_returned!
+    end
+    assert_equal first, CdpRampTransaction.find(stale.id).returned_at, "stamped once"
+  end
+
+  test "mark_token_minted! does not move a row that left initiated after it loaded" do
+    stale, rival = stale_and_rival(status: "initiated")
+    rival.mark_returned!
+
+    assert_not stale.mark_token_minted!
+    assert_row stale, status: "returned", signature: nil
+  end
+
+  test "a terminal write from a stale object does not replace the terminal state the row already reached" do
+    { mark_failed!: "success", mark_expired!: "success", mark_success!: "failed" }.each do |late, reached|
+      stale, rival = stale_and_rival(status: "sent", sent_signature: "Sig-#{late}")
+      assert rival.public_send("mark_#{reached == 'success' ? 'success' : 'failed'}!")
+
+      assert_not stale.public_send(late), late.to_s
+      assert_row stale, status: reached, signature: "Sig-#{late}"
+    end
+  end
+
   # ── THE FAILED-SEND CAP (cap-cashout-failed-send-rearms) ──────────────────
   #
   # A Phantom cash-out wire names the HOUSE as fee payer, and a wire that
@@ -292,7 +415,9 @@ class CdpRampTransactionTest < ActiveSupport::TestCase
   # USDC twice. Shared by Cdp::OfframpSendJob#verify_pending_send and
   # Cdp::OfframpSendsController#cosign, so it is pinned here once.
 
-  def sending_ramp(broadcast_at:)
+  CEILING = 1_000
+
+  def sending_ramp(broadcast_at:, ceiling: CEILING)
     ramp = CdpRampTransaction.create!(
       user: users(:jordan), direction: "offramp", wallet_mode: "web3",
       wallet_address: Solana::Keypair.generate.address, status: "cdp_created",
@@ -300,47 +425,172 @@ class CdpRampTransactionTest < ActiveSupport::TestCase
       sell_amount_value: BigDecimal("19"), sell_amount_currency: "USDC",
       cashout_deadline_at: 25.minutes.from_now
     )
-    ramp.mark_sending!("SigUnderTest")
+    ramp.mark_sending!("SigUnderTest", last_valid_block_height: ceiling)
     ramp.update!(broadcast_at: broadcast_at)
     ramp
   end
 
-  test "send_verdict calls a confirmed status landed" do
-    ramp = sending_ramp(broadcast_at: 1.minute.ago)
-    status = { "err" => nil, "confirmationStatus" => "confirmed" }
-    assert_equal :landed, ramp.send_verdict(status)
-    assert_equal :landed, ramp.send_verdict(status.merge("confirmationStatus" => "finalized"))
+  ERR = { "InstructionError" => [2, { "Custom" => 1 }] }.freeze
+  PAST_FLOOR = CdpRampTransaction::BLOCKHASH_LAPSE + 10.seconds
+
+  # THE VERDICT TABLE (send-verdict-needs-confirmed). Every row is one state
+  # the chain can show for a recorded send, with the only answer that is safe.
+  test "the verdict table: a status counts only at confirmed or finalized" do
+    ramp = sending_ramp(broadcast_at: PAST_FLOOR.ago)
+
+    [
+      [{ "err" => nil, "confirmationStatus" => "confirmed" }, :landed],
+      [{ "err" => nil, "confirmationStatus" => "finalized" }, :landed],
+      [{ "err" => nil, "confirmationStatus" => "processed" }, :ambiguous],
+      [{ "err" => ERR, "confirmationStatus" => "confirmed" }, :failed],
+      [{ "err" => ERR, "confirmationStatus" => "finalized" }, :failed],
+      [{ "err" => ERR, "confirmationStatus" => "processed" }, :ambiguous],
+      [{ "err" => ERR }, :ambiguous],
+      [{ "err" => ERR, "confirmationStatus" => nil }, :ambiguous]
+    ].each do |status, expected|
+      # The height is past the ceiling in every row: a present status is never
+      # overruled by it, in either direction.
+      assert_equal expected, ramp.send_verdict(status, block_height: CEILING + 500), status.inspect
+      assert_equal expected, ramp.send_verdict(status), status.inspect
+    end
   end
 
-  test "send_verdict calls an on-chain err failed, whatever its age" do
-    assert_equal :failed, sending_ramp(broadcast_at: 1.minute.ago).send_verdict({ "err" => { "InstructionError" => 1 } })
-    assert_equal :failed, sending_ramp(broadcast_at: 1.hour.ago).send_verdict({ "err" => { "InstructionError" => 1 } })
+  test "REGRESSION: an error seen only at processed is not failed, whatever the age or the height" do
+    status = { "err" => ERR, "confirmationStatus" => "processed" }
+
+    [1.minute, 1.hour].each do |age|
+      ramp = sending_ramp(broadcast_at: age.ago)
+      assert_equal :ambiguous, ramp.send_verdict(status, block_height: CEILING + 500),
+                   "an error at processed can be dropped with its fork, and the transfer can still land: " \
+                   "calling it failed re-arms the cash-out and the player's USDC goes out twice"
+    end
   end
 
-  test "send_verdict calls a MISSING status AMBIGUOUS inside the blockhash window" do
-    ramp = sending_ramp(broadcast_at: 30.seconds.ago)
+  test "the verdict table: no status is never_landed only past the floor AND past the last valid height" do
+    inside = sending_ramp(broadcast_at: 30.seconds.ago)
+    past = sending_ramp(broadcast_at: PAST_FLOOR.ago)
 
-    assert_equal :ambiguous, ramp.send_verdict(nil),
-                 "a signature absent from getSignatureStatuses is in-flight or unindexed just as " \
-                 "often as it is dead — rewinding on it builds a SECOND full-amount transfer and " \
-                 "sends the player's USDC twice"
+    # Inside the window: never dead, whatever the height reads.
+    assert_equal :ambiguous, inside.send_verdict(nil)
+    assert_equal :ambiguous, inside.send_verdict(nil, block_height: CEILING + 500),
+                 "the five-minute floor still holds when the height is past the ceiling"
+
+    # Past the floor: the wall clock alone proves nothing.
+    assert_equal :ambiguous, past.send_verdict(nil),
+                 "five minutes of silence is a guess about block production, not proof the blockhash is dead"
+    # Height unreadable.
+    assert_equal :ambiguous, past.send_verdict(nil, block_height: nil)
+    # Height at or below the ceiling: the wire can still land.
+    assert_equal :ambiguous, past.send_verdict(nil, block_height: CEILING - 1)
+    assert_equal :ambiguous, past.send_verdict(nil, block_height: CEILING)
+    # Past it: dead.
+    assert_equal :never_landed, past.send_verdict(nil, block_height: CEILING + 1)
   end
 
-  test "send_verdict calls a missing status never_landed only past the blockhash window" do
-    assert_equal :ambiguous, sending_ramp(broadcast_at: (CdpRampTransaction::BLOCKHASH_LAPSE - 10.seconds).ago).send_verdict(nil)
-    assert_equal :never_landed, sending_ramp(broadcast_at: (CdpRampTransaction::BLOCKHASH_LAPSE + 10.seconds).ago).send_verdict(nil)
+  test "the verdict table: a send with no recorded ceiling is never dead by absence" do
+    ramp = sending_ramp(broadcast_at: 1.hour.ago, ceiling: nil)
+
+    assert_nil ramp.last_valid_block_height
+    assert_equal :ambiguous, ramp.send_verdict(nil, block_height: 9_999_999)
   end
 
   test "send_verdict is ambiguous with no broadcast anchor at all" do
     ramp = sending_ramp(broadcast_at: 1.hour.ago)
     ramp.update!(broadcast_at: nil)
 
-    assert_equal :ambiguous, ramp.send_verdict(nil),
+    assert_equal :ambiguous, ramp.send_verdict(nil, block_height: CEILING + 500),
                  "no anchor cannot prove deadness, so it must never read as verified-dead"
   end
 
-  test "send_verdict is ambiguous for a processed-but-unconfirmed status" do
-    ramp = sending_ramp(broadcast_at: 1.hour.ago)
-    assert_equal :ambiguous, ramp.send_verdict({ "err" => nil, "confirmationStatus" => "processed" })
+  # ── #chain_send_verdict: the same table, with the chain read in order ────
+
+  test "chain_send_verdict reads the finalized height BEFORE it reads the status again" do
+    ramp = sending_ramp(broadcast_at: PAST_FLOOR.ago)
+    order = []
+    client = FakeSolanaClient.new({}, block_height: CEILING + 1)
+    client.define_singleton_method(:get_block_height) { |commitment: "confirmed"| order << [:height, commitment]; CEILING + 1 }
+
+    verdict = ramp.chain_send_verdict(nil, client: client) { order << :status; nil }
+
+    assert_equal :never_landed, verdict
+    assert_equal [[:height, "finalized"], :status], order,
+                 "the height must be finalized first, so a landing at or below it is visible to the read that follows"
+  end
+
+  test "chain_send_verdict: a landing seen by the second read wins over the height" do
+    ramp = sending_ramp(broadcast_at: PAST_FLOOR.ago)
+    client = FakeSolanaClient.new({}, block_height: CEILING + 1)
+
+    landed = { "err" => nil, "confirmationStatus" => "finalized" }
+    assert_equal :landed, ramp.chain_send_verdict(nil, client: client) { landed }
+    assert_equal :ambiguous, ramp.chain_send_verdict(nil, client: client) { { "err" => nil, "confirmationStatus" => "processed" } }
+  end
+
+  test "chain_send_verdict: an unreadable height, or a second read that fails, is ambiguous" do
+    ramp = sending_ramp(broadcast_at: PAST_FLOOR.ago)
+    rereads = 0
+
+    unreadable = FakeSolanaClient.new({}) # get_block_height raises
+    assert_equal :ambiguous, ramp.chain_send_verdict(nil, client: unreadable) { rereads += 1; nil }
+    assert_equal 0, rereads, "with no height there is nothing to prove, so the status is not read again"
+
+    readable = FakeSolanaClient.new({}, block_height: CEILING + 1)
+    assert_equal :ambiguous, ramp.chain_send_verdict(nil, client: readable) { raise Net::ReadTimeout, "t" }
+    assert_equal :ambiguous, ramp.chain_send_verdict(nil, client: readable) { raise OnchainSendVerdict::Unread }
+    assert ramp.reload.sending?
+  end
+
+  test "chain_send_verdict: inside the floor nothing is proved and nothing is read twice" do
+    ramp = sending_ramp(broadcast_at: 30.seconds.ago)
+    client = FakeSolanaClient.new({}, block_height: CEILING + 1)
+
+    assert_equal :ambiguous, ramp.chain_send_verdict(nil, client: client) { flunk "no second read inside the floor" }
+    assert_empty client.block_height_calls
+  end
+
+  test "chain_send_verdict gives a send with no ceiling one, and does not call it dead on that read" do
+    ramp = sending_ramp(broadcast_at: 1.hour.ago, ceiling: nil)
+    client = FakeSolanaClient.new({}, block_height: 5_000)
+
+    assert_equal :ambiguous, ramp.chain_send_verdict(nil, client: client) { flunk "no proof on the read that records the ceiling" }
+    expected = 5_000 + OnchainSendVerdict::BLOCKHASH_LIFETIME_BLOCKS + OnchainSendVerdict::BLOCKHASH_CEILING_MARGIN
+    assert_equal expected, ramp.reload.last_valid_block_height
+    # The ceiling is read at confirmed; the proof that follows reads finalized,
+    # which is below a ceiling made from the same chain a moment before.
+    assert_equal %w[confirmed finalized], client.block_height_calls
+
+    # A later read, with the finalized height past that ceiling, is the proof.
+    later = FakeSolanaClient.new({}, block_height: expected + 1)
+    assert_equal :never_landed, ramp.chain_send_verdict(nil, client: later) { nil }
+  end
+
+  test "a ceiling belongs to one send: the claim writes it and every rewind clears it" do
+    ramp = sending_ramp(broadcast_at: 1.minute.ago)
+    assert_equal CEILING, ramp.last_valid_block_height
+
+    ramp.reset_failed_send!
+    assert_nil ramp.reload.last_valid_block_height
+
+    ramp.mark_sending!("SecondSig", last_valid_block_height: 2_000)
+    assert_equal :rearmed, ramp.rearm_after_failed_send!
+    assert_nil ramp.reload.last_valid_block_height
+
+    # A claim that brings no ceiling leaves none behind from the wire before it.
+    ramp.mark_sending!("ThirdSig")
+    assert_nil ramp.reload.last_valid_block_height
+  end
+
+  test "record_send_ceiling! attaches only to the send the row still names" do
+    ramp = sending_ramp(broadcast_at: 1.minute.ago, ceiling: nil)
+    stale = CdpRampTransaction.find(ramp.id)
+
+    ramp.reset_failed_send!
+    ramp.mark_sending!("NewerSig")
+
+    assert_not stale.record_send_ceiling!(777), "a ceiling read for an older wire must not attach to a newer one"
+    assert_nil ramp.reload.last_valid_block_height
+    assert ramp.record_send_ceiling!(888)
+    assert_not ramp.record_send_ceiling!(999), "a recorded ceiling is never moved"
+    assert_equal 888, ramp.reload.last_valid_block_height
   end
 end

@@ -117,9 +117,13 @@ module Admin
     end
 
     def operator_relay_ticket(action, wire, facts)
+      # The ceiling on the block height this wire can land in, read after the
+      # build. Never raises and waits five seconds at most; nil means the
+      # status read will never call this transaction NEVER LANDED.
       Solana::OperatorRelay.issue(
         action: action, wire: wire, admin_id: current_user.id,
-        facts: facts.merge(fee_payer: Solana::Keypair.admin.to_base58)
+        facts: facts.merge(fee_payer: Solana::Keypair.admin.to_base58),
+        last_valid_block_height: OnchainSendVerdict.blockhash_ceiling(Solana::Config.client)
       )
     end
 

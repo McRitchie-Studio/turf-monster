@@ -189,7 +189,10 @@ module Admin
         # signatures, so two settlements land. The claim is a single conditional
         # UPDATE; exactly one caller wins it. See
         # PendingTransaction#claim_for_broadcast! for why it is not `with_lock`.
-        unless @tx.claim_for_broadcast!(signature)
+        # The claim also records a ceiling on the block height the wire can
+        # land in (nil when the height cannot be read; Reconcile then records
+        # one on its first read).
+        unless @tx.claim_for_broadcast!(signature, last_valid_block_height: OnchainSendVerdict.blockhash_ceiling(vault.client))
           raise "This transaction is already being broadcast (it is now #{@tx.status}) — " \
                 "reconcile it on chain rather than sending a second one."
         end
@@ -449,7 +452,7 @@ module Admin
         raise "This transaction is no longer pending (it is now #{@tx.reload.status})." unless stored
         @tx.reload
 
-        unless @tx.claim_for_broadcast!(signature)
+        unless @tx.claim_for_broadcast!(signature, last_valid_block_height: OnchainSendVerdict.blockhash_ceiling(vault.client))
           raise "This transaction is already being broadcast (it is now #{@tx.status}) — " \
                 "reconcile it on chain rather than sending a second one."
         end

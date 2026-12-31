@@ -309,17 +309,27 @@ class Admin::PendingTransactionsBroadcastRecordTest < ActionDispatch::Integratio
 
   # THE OTHER HALF OF THE BLOCKER, and the one that was a Rails console: the row
   # above must actually get out. Nothing landed and the blockhash window has
-  # lapsed, so the chain PROVES it can never land.
+  # lapsed, so the chain PROVES it can never land. The proof is the chain's
+  # finalized block height past the row's last valid height; five minutes of
+  # silence alone frees nothing.
   test "reconcile frees a row whose wire the node refused, once its blockhash lapsed" do
     tx = ptx
     vault = FakeVault.new(broadcast_raises: Solana::Client::RpcError.new("Blockhash not found", code: -32002))
     with_vault(vault, verifier: ->(**) { true }) { broadcast(tx) }
 
     # The window has to have lapsed — inside it the honest answer is "wait".
-    tx.reload.update_columns(broadcast_at: (OnchainSendVerdict::BLOCKHASH_LAPSE + 1.minute).ago)
+    tx.reload.update_columns(broadcast_at: (OnchainSendVerdict::BLOCKHASH_LAPSE + 1.minute).ago, last_valid_block_height: 1_000)
+
+    # Height unread, then at the ceiling: the row may still land.
+    [nil, 1_000].each do |height|
+      Solana::Vault.stub :new, FakeVault.new(block_height: height) do
+        post reconcile_admin_pending_transaction_path(slug: tx.slug), as: :json
+      end
+      assert_equal ["submitted", "FAKE_SIG_SIGNED_WIRE"], [tx.reload.status, tx.tx_signature], "block height #{height.inspect}"
+    end
 
     # signature_statuses is empty, so the chain has never heard of it.
-    Solana::Vault.stub :new, FakeVault.new do
+    Solana::Vault.stub :new, FakeVault.new(block_height: 1_001) do
       post reconcile_admin_pending_transaction_path(slug: tx.slug), as: :json
     end
 
@@ -336,10 +346,10 @@ class Admin::PendingTransactionsBroadcastRecordTest < ActionDispatch::Integratio
     tx = ptx
     vault = FakeVault.new(broadcast_raises: RuntimeError.new("connection reset while sending"))
     with_vault(vault, verifier: ->(**) { true }) { broadcast(tx) }
-    tx.reload.update_columns(broadcast_at: (OnchainSendVerdict::BLOCKHASH_LAPSE + 1.minute).ago)
+    tx.reload.update_columns(broadcast_at: (OnchainSendVerdict::BLOCKHASH_LAPSE + 1.minute).ago, last_valid_block_height: 1_000)
 
     reads = []
-    settled = FakeVault.new
+    settled = FakeVault.new(block_height: 1_001)
     settled.define_singleton_method(:read_contest) { |_slug, commitment: nil| reads << commitment; { status: "Settled" } }
     Solana::Vault.stub :new, settled do
       post reconcile_admin_pending_transaction_path(slug: tx.slug), as: :json
@@ -356,9 +366,9 @@ class Admin::PendingTransactionsBroadcastRecordTest < ActionDispatch::Integratio
     tx = ptx
     vault = FakeVault.new(broadcast_raises: RuntimeError.new("connection reset while sending"))
     with_vault(vault, verifier: ->(**) { true }) { broadcast(tx) }
-    tx.reload.update_columns(broadcast_at: (OnchainSendVerdict::BLOCKHASH_LAPSE + 1.minute).ago)
+    tx.reload.update_columns(broadcast_at: (OnchainSendVerdict::BLOCKHASH_LAPSE + 1.minute).ago, last_valid_block_height: 1_000)
 
-    unreadable = FakeVault.new
+    unreadable = FakeVault.new(block_height: 1_001)
     unreadable.define_singleton_method(:read_contest) { |*, **| raise Solana::Client::RpcError, "429 Too Many Requests" }
     Solana::Vault.stub :new, unreadable do
       post reconcile_admin_pending_transaction_path(slug: tx.slug), as: :json

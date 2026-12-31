@@ -98,30 +98,48 @@ class CdpRampTransaction < ApplicationRecord
   # Each guard makes the transition idempotent and refuses to downgrade a
   # further-along row (a stale poll/return hit can't rewind the lifecycle).
   # All return false on a refused transition instead of raising.
+  #
+  # THE GUARD THAT COUNTS IS IN THE WRITE. Every transition is one UPDATE
+  # conditional on the state it expects (#transition!), so an object loaded
+  # before a rival moved the row cannot write the row backwards. The check on
+  # this object's own attributes is only the cheap early answer.
+
+  NON_TERMINAL_STATUSES = (statuses.keys - TERMINAL_STATUSES).freeze
 
   # Session token minted + hosted URL handed to the client.
   def mark_token_minted!
     return false unless initiated?
-    update!(status: :token_minted)
+
+    transition!({ status: "initiated" }, status: "token_minted")
   end
 
   # Redirect-page hit. UX signal ONLY — never confirmation (the redirect
   # carries no documented params). Stamps returned_at once; advances status
   # only when nothing further has already happened.
+  #
+  # Two conditional writes, each on its own fact. A stale object that still
+  # reads token_minted must not write `returned` over a row the poll has
+  # moved to cdp_created or a send has moved to sending: that would re-open
+  # the send for a cash-out whose transfer is already out.
   def mark_returned!
     return false if terminal?
-    attrs = {}
-    attrs[:returned_at] = Time.current if returned_at.blank?
-    attrs[:status] = :returned if initiated? || token_minted?
-    update!(attrs) if attrs.any?
+
+    transition!({ status: NON_TERMINAL_STATUSES, returned_at: nil }, returned_at: Time.current) if returned_at.blank?
+    transition!({ status: %w[initiated token_minted] }, status: "returned") if initiated? || token_minted?
     true
   end
 
   # Offramp: the CDP transaction exists (TRANSACTION_STATUS_CREATED) — gates
   # our USDC send within the 30-minute cashout window.
+  #
+  # Conditional on the row still being pre-CDP. Two poll jobs can hold one
+  # row; without the condition the slower one wrote cdp_created over a row
+  # the faster one's send had already moved to sending, and the next send
+  # job built a second transfer.
   def mark_cdp_created!
     return false unless pre_cdp?
-    update!(status: :cdp_created)
+
+    transition!({ status: PRE_CDP_STATUSES }, status: "cdp_created")
   end
 
   # Offramp send (managed mode): the signature is persisted in the SAME write
@@ -133,24 +151,80 @@ class CdpRampTransaction < ApplicationRecord
   # broadcast_at records the actual broadcast-attempt time — the send job's
   # blockhash-lapse verdict anchors HERE, never on confirmed_at (the user's
   # confirmation click can legally precede the broadcast by minutes).
-  def mark_sending!(signature)
+  #
+  # last_valid_block_height is the CEILING on the block height this wire can
+  # land in (OnchainSendVerdict.blockhash_ceiling, read by the caller after the
+  # wire was built). It is written in the same statement as the signature it
+  # belongs to, nil included, so a ceiling never outlives its wire. A nil is
+  # filled in by the first verdict read (#record_send_ceiling!).
+  #
+  # THE CLAIM IS ONE CONDITIONAL UPDATE (#transition!): it wins only
+  # while the ROW, not this object, is still cdp_created.
+  # Two jobs that both loaded the row as cdp_created both build a wire; one
+  # claim wins and the other answers false, so its wire is never broadcast.
+  def mark_sending!(signature, last_valid_block_height: nil)
     return false if signature.blank?
     return true if sending? && sent_signature == signature
     return false unless cdp_created?
-    update!(status: :sending, sent_signature: signature, broadcast_at: Time.current)
+
+    transition!({ status: "cdp_created" },
+                status: "sending", sent_signature: signature, broadcast_at: Time.current,
+                last_valid_block_height: last_valid_block_height)
+  end
+
+  # EVERY WRITE THAT MOVES THE ROW IS CONDITIONAL ON THE ROW IT WAS JUDGED ON.
+  #
+  # The callers of the transitions here read the network between loading the
+  # row and acting: the send paths read the chain up to three times (the
+  # status, the finalized block height, the status again). A guard on this
+  # object's own attributes then says only what the row was when it was
+  # loaded. `update!` on top of it writes whatever a rival run did in between
+  # out of existence: a run that proved signature A dead wiped signature B,
+  # which a rival had just sent, and queued a third transfer while B could
+  # still land.
+  #
+  # So the write names the state it expects in its WHERE clause and reports
+  # whether it won. Either way this object is reloaded, so the caller sees
+  # the row as it now is. It is a plain UPDATE: no validation and no callback
+  # runs. No validation reads a column written here, and the model has no
+  # update callback.
+  def transition!(expected, **attrs)
+    won = self.class.where(id: id).where(expected).update_all(attrs.merge(updated_at: Time.current)) == 1
+    reload
+    won
+  end
+  private :transition!
+
+  # OnchainSendVerdict: give the outstanding send a ceiling it did not get at
+  # its claim. Guarded on the signature, so it can only attach to that wire.
+  def record_send_ceiling!(height)
+    return false if height.nil? || !sending? || sent_signature.blank?
+
+    won = self.class.where(id: id, status: "sending", sent_signature: sent_signature, last_valid_block_height: nil)
+                    .update_all(last_valid_block_height: height) == 1
+    if won
+      self.last_valid_block_height = height
+      clear_attribute_changes([:last_valid_block_height])
+    end
+    won
   end
 
   # Offramp send confirmed on-chain (managed mode, from :sending) or a
   # client-reported + server-verified Phantom send (from :cdp_created — the
   # client broadcast, so there is no local :sending step). Refuses to
   # overwrite a DIFFERENT already-recorded signature.
+  #
+  # Conditional on the status and the signature this object holds
+  # (#transition!): a landing proved for one signature is never
+  # recorded on a row that has since moved to another.
   def mark_sent!(signature = nil)
     return true if sent? && (signature.blank? || sent_signature == signature)
     return false unless cdp_created? || sending?
     return false if signature.present? && sent_signature.present? && sent_signature != signature
-    attrs = { status: :sent }
+
+    attrs = { status: "sent" }
     attrs[:sent_signature] = signature if signature.present?
-    update!(attrs)
+    transition!({ status: status, sent_signature: sent_signature }, **attrs)
   end
 
   # THE FOUR-WAY VERDICT on a recorded send (:landed / :failed / :never_landed
@@ -163,13 +237,23 @@ class CdpRampTransaction < ApplicationRecord
 
   # DELIBERATE rewind — the one exception to "never rewind", allowed only
   # after an on-chain verification proved the broadcast definitively failed
-  # (getSignatureStatuses returned an err, or the blockhash window lapsed with
-  # the signature never appearing). Clears the dead signature AND its
-  # broadcast_at anchor so a fresh, fully re-guarded attempt can build a new
-  # transaction with its own broadcast timestamp.
-  def reset_failed_send!
-    return false unless sending?
-    update!(status: :cdp_created, sent_signature: nil, broadcast_at: nil)
+  # (getSignatureStatuses returned an err at confirmed or finalized, or the
+  # finalized block height passed the send's last valid height with the
+  # signature never appearing). Clears the dead signature, its broadcast_at
+  # anchor AND its block-height ceiling so a fresh, fully re-guarded attempt
+  # can build a new transaction with its own.
+  #
+  # `signature` is THE ONE THE CALLER PROVED DEAD, read before its chain
+  # reads. The rewind is one conditional UPDATE on status sending AND that
+  # signature (#transition!, as PendingTransaction#rewind_broadcast!
+  # is), and answers whether it won. A caller queues or builds the next
+  # attempt ONLY on true: false means the row moved on while the chain was
+  # being read, and the send it now names was never judged.
+  def reset_failed_send!(signature = sent_signature)
+    return false if signature.blank?
+
+    transition!({ status: "sending", sent_signature: signature },
+                status: "cdp_created", sent_signature: nil, broadcast_at: nil, last_valid_block_height: nil)
   end
 
   # ── THE FAILED-SEND CAP (cap-cashout-failed-send-rearms) ─────────────────
@@ -212,16 +296,22 @@ class CdpRampTransaction < ApplicationRecord
   #
   # `>=`, not `==`: a row counted past the cap (the constant lowered while the
   # row was live) must still end, not re-arm forever.
-  def rearm_after_failed_send!
+  #
+  # `signature` is the one the caller proved failed. Both writes are
+  # conditional on status sending, that signature AND the count this object
+  # holds (#transition!), so one failed landing is counted once and
+  # never against a send that was not judged. A lost write answers false.
+  def rearm_after_failed_send!(signature = sent_signature)
     return false unless sending?
+    return false if signature.blank?
 
+    expected = { status: "sending", sent_signature: signature, failed_send_count: failed_send_count }
     count = failed_send_count + 1
     if count >= MAX_FAILED_SENDS
-      update!(status: :failed, failed_send_count: count)
-      :exhausted
+      transition!(expected, status: "failed", failed_send_count: count) && :exhausted
     else
-      update!(status: :cdp_created, sent_signature: nil, broadcast_at: nil, failed_send_count: count)
-      :rearmed
+      transition!(expected, status: "cdp_created", sent_signature: nil, broadcast_at: nil,
+                            last_valid_block_height: nil, failed_send_count: count) && :rearmed
     end
   end
 
@@ -231,19 +321,24 @@ class CdpRampTransaction < ApplicationRecord
     failed? && failed_send_count >= MAX_FAILED_SENDS
   end
 
+  # The three terminal writes win only while the ROW is not terminal, so a
+  # stale object cannot write one terminal state over another.
   def mark_success!
     return false if terminal?
-    update!(status: :success)
+
+    transition!({ status: NON_TERMINAL_STATUSES }, status: "success")
   end
 
   def mark_failed!
     return false if terminal?
-    update!(status: :failed)
+
+    transition!({ status: NON_TERMINAL_STATUSES }, status: "failed")
   end
 
   def mark_expired!
     return false if terminal?
-    update!(status: :expired)
+
+    transition!({ status: NON_TERMINAL_STATUSES }, status: "expired")
   end
 
   private

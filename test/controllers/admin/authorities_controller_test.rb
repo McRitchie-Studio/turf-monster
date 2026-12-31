@@ -57,8 +57,9 @@ class Admin::AuthoritiesControllerTest < ActionDispatch::IntegrationTest
     # different test — it trips the guard at the top of the action and never
     # reaches the UPDATE that carried the defect.
     def initialize(signers: [SYSTEM, ALEX, MASON], governance: { thresholds: Array.new(32, 0) }, broadcast_raises: nil,
-                   read_back: nil, signature_statuses: {}, on_build: nil, account_infos: {})
+                   read_back: nil, signature_statuses: {}, on_build: nil, account_infos: {}, block_height: nil)
       @signers = signers
+      @block_height = block_height # getBlockHeight answer; nil makes the read fail
       @governance = governance
       @broadcast_raises = broadcast_raises
       @read_back = read_back
@@ -132,7 +133,9 @@ class Admin::AuthoritiesControllerTest < ActionDispatch::IntegrationTest
     # decoder self-check is modelled rather than side-stepped.
     def signature_for_wire(_wire) = "LANDED_SIGNATURE"
 
-    def client = @client ||= FakeSolanaClient.new(@signature_statuses || {}, account_infos: @account_infos)
+    def client
+      @client ||= FakeSolanaClient.new(@signature_statuses || {}, account_infos: @account_infos, block_height: @block_height)
+    end
   end
 
   # THE CLAIM, BROADCAST AND RECOVERY RULES ARE WHAT THIS FILE PINS, on a rotation
@@ -933,20 +936,30 @@ class Admin::AuthoritiesControllerTest < ActionDispatch::IntegrationTest
   # failed is caught by the signature guard rather than the legacy one. That
   # guard refuses it FOREVER unless something can settle it — which is the
   # brick this task exists to remove, so the page owes it a Reconcile.
-  test "an eviction the node refused is freed by reconcile once its blockhash lapsed" do
+  test "an eviction the node refused is freed by reconcile once the chain is past its last valid block height" do
     refused = Solana::Client::RpcError.new("Blockhash not found", code: -32002)
     row = armed_row(StubVault.new)
-    with_vault(StubVault.new(broadcast_raises: refused)) { broadcast_row(row) }
+    with_vault(StubVault.new(broadcast_raises: refused, block_height: 700)) { broadcast_row(row) }
 
     row.reload
     assert_equal "submitted", row.status, "a coded refusal is not a proof, so the claim is kept"
     assert_equal "LANDED_SIGNATURE", row.tx_signature
+    ceiling = 700 + OnchainSendVerdict::BLOCKHASH_LIFETIME_BLOCKS + OnchainSendVerdict::BLOCKHASH_CEILING_MARGIN
+    assert_equal ceiling, row.last_valid_block_height, "the claim recorded the height the wire can land in"
 
     post admin_cancel_authority_rotation_path(row.slug)
     assert_equal "submitted", row.reload.status, "cancel cannot discard something that may be on chain"
 
     row.update_columns(broadcast_at: (OnchainSendVerdict::BLOCKHASH_LAPSE + 1.minute).ago)
-    with_vault(StubVault.new) { post admin_reconcile_authority_rotation_path(row.slug) }
+
+    # Past five minutes is not the proof: height unread, then not yet past.
+    [nil, ceiling].each do |height|
+      with_vault(StubVault.new(block_height: height)) { post admin_reconcile_authority_rotation_path(row.slug) }
+      assert_equal "submitted", row.reload.status, "block height #{height.inspect}: it may still land"
+      assert_equal "LANDED_SIGNATURE", row.tx_signature
+    end
+
+    with_vault(StubVault.new(block_height: ceiling + 1)) { post admin_reconcile_authority_rotation_path(row.slug) }
 
     row.reload
     assert row.pending?, "verified-dead on chain, so the eviction is armed again"

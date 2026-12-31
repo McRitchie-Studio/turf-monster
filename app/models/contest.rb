@@ -540,7 +540,7 @@ class Contest < ApplicationRecord
     update_columns(
       status:               "pending",
       onchain_contest_id:   Solana::Keypair.encode_base58(vault.contest_pda(slug).first),
-      onchain_tx_signature: signature,
+      onchain_tx_signature: signature, onchain_last_valid_block_height: nil, # the ceiling is the old wire's
       accepts_usdt:         true,
       updated_at:           Time.current
     )
@@ -1275,4 +1275,16 @@ class Contest < ApplicationRecord
   # Coming soon, reveal_at and hold (#reveal!, #alert_coming_soon_at_lock!).
   # Included at the foot: docs/workflows cites this file by line.
   include Reveal
+
+  # `onchain_last_valid_block_height` is the ceiling on the block height the
+  # create transaction named by `onchain_tx_signature` can land in
+  # (Contests::PendingReconciler records it; OnchainSendVerdict reads it). It
+  # belongs to that one signature, so a save that changes the signature drops
+  # it: a new wire must never be called dead on an older wire's height.
+  # At the foot: docs/workflows cites this file by line.
+  def clear_stale_create_ceiling
+    self.onchain_last_valid_block_height = nil unless will_save_change_to_onchain_last_valid_block_height?
+  end
+  private :clear_stale_create_ceiling
+  before_save :clear_stale_create_ceiling, if: :will_save_change_to_onchain_tx_signature?
 end

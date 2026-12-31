@@ -115,14 +115,102 @@ class PendingTransactionBroadcastClaimTest < ActiveSupport::TestCase
     assert_nil tx.tx_signature
   end
 
-  test "reconcile rewinds a transaction the chain never saw, once its blockhash lapsed" do
+  # A chain that answers a block height and has no status for any signature.
+  # nil makes the height read fail.
+  def chain(block_height:, statuses: {})
+    SettlementScenario::Chain.new(statuses: statuses, block_height: block_height)
+  end
+
+  test "reconcile rewinds a transaction the chain never saw, once the chain is past its last valid block height" do
     tx = ptx
-    tx.claim_for_broadcast!("SIG_DEAD")
+    tx.claim_for_broadcast!("SIG_DEAD", last_valid_block_height: 1_000)
     tx.update_columns(broadcast_at: (OnchainSendVerdict::BLOCKHASH_LAPSE + 1.minute).ago)
 
-    assert_equal :never_landed, tx.reconcile_broadcast!(nil)
+    vault = chain(block_height: 1_001)
+    assert_equal :never_landed, tx.reconcile_broadcast!(nil, vault: vault)
+    assert_equal ["finalized"], vault.client.block_height_calls, "the proof is the finalized height"
+    assert_equal ["SIG_DEAD"], vault.client.status_calls, "and the status is read again after it"
     assert tx.reload.pending?
     assert_nil tx.tx_signature
+    assert_nil tx.last_valid_block_height, "a rewound row carries no ceiling into its next wire"
+  end
+
+  # THE WALL CLOCK IS NOT THE PROOF. Five minutes of silence on a slow or
+  # halted cluster is a transaction that can still land.
+  test "reconcile does NOT rewind on the clock alone: height unread, at the ceiling, or no ceiling recorded" do
+    [[1_000, nil], [1_000, 1_000], [1_000, 999]].each do |ceiling, height|
+      tx = ptx
+      tx.claim_for_broadcast!("SIG_SILENT_#{height.inspect}", last_valid_block_height: ceiling)
+      tx.update_columns(broadcast_at: 1.hour.ago)
+
+      assert_equal :ambiguous, tx.reconcile_broadcast!(nil, vault: chain(block_height: height)), "height #{height.inspect}"
+      assert_equal "submitted", tx.reload.status
+    end
+  end
+
+  test "a row claimed with no ceiling is given one by its first reconcile, and is not rewound by it" do
+    tx = ptx
+    tx.claim_for_broadcast!("SIG_LEGACY")
+    tx.update_columns(broadcast_at: 1.hour.ago)
+
+    assert_equal :ambiguous, tx.reconcile_broadcast!(nil, vault: chain(block_height: 5_000))
+    ceiling = 5_000 + OnchainSendVerdict::BLOCKHASH_LIFETIME_BLOCKS + OnchainSendVerdict::BLOCKHASH_CEILING_MARGIN
+    assert_equal ceiling, tx.reload.last_valid_block_height
+    assert_equal "submitted", tx.status
+
+    assert_equal :never_landed, tx.reconcile_broadcast!(nil, vault: chain(block_height: ceiling + 1))
+  end
+
+  test "a landing seen only by the second status read is landed, not never_landed" do
+    tx = ptx
+    tx.claim_for_broadcast!("SIG_LATE", last_valid_block_height: 1_000)
+    tx.update_columns(broadcast_at: 1.hour.ago)
+
+    late = { "SIG_LATE" => ->(_read) { landed_status } }
+    assert_equal :landed, tx.reconcile_broadcast!(nil, vault: chain(block_height: 1_001, statuses: late))
+    assert_equal "submitted", tx.reload.status
+  end
+
+  test "reconcile does not rewind on an error seen only at processed" do
+    tx = ptx
+    tx.claim_for_broadcast!("SIG_FORKED", last_valid_block_height: 1_000)
+    tx.update_columns(broadcast_at: 1.hour.ago)
+
+    forked = failed_status.merge("confirmationStatus" => "processed")
+    assert_equal :ambiguous, tx.reconcile_broadcast!(forked, vault: chain(block_height: 9_999))
+    assert_equal ["submitted", "SIG_FORKED"], [tx.reload.status, tx.tx_signature]
+  end
+
+  # ── A NONCE WIRE IS BOUNDED BY ITS NONCE, NOT BY A BLOCK HEIGHT ──────────
+
+  def nonce_row(signature)
+    tx = ptx
+    tx.update!(metadata: tx.parsed_metadata.merge("console_nonce" => { "pubkey" => "NoncePubkey111", "value" => "BuiltOnThisValue" }).to_json)
+    tx.claim_for_broadcast!(signature, last_valid_block_height: 1_000)
+    tx.update_columns(broadcast_at: 1.hour.ago)
+    tx
+  end
+
+  test "a nonce wire is never called dead by a block height" do
+    tx = nonce_row("SIG_NONCE")
+
+    assert_nil tx.send_last_valid_block_height
+    assert_equal :ambiguous, tx.send_verdict(nil, block_height: 9_999_999)
+    # The nonce account cannot be read on this chain: nothing is proved.
+    assert_equal :ambiguous, tx.reconcile_broadcast!(nil, vault: chain(block_height: 9_999_999))
+    assert_equal "submitted", tx.reload.status
+  end
+
+  test "a nonce wire is dead once the caller has proved its nonce moved on, and only past the floor" do
+    tx = nonce_row("SIG_NONCE_SPENT")
+
+    assert_equal :never_landed, tx.reconcile_broadcast!(nil, nonce_advanced: true)
+    assert tx.reload.pending?
+
+    fresh = nonce_row("SIG_NONCE_FRESH")
+    fresh.update_columns(broadcast_at: 1.minute.ago)
+    assert_equal :ambiguous, fresh.reconcile_broadcast!(nil, nonce_advanced: true)
+    assert_equal "submitted", fresh.reload.status
   end
 
   # THE TRAP THE VERDICT EXISTS TO CLOSE. "No row" is NOT "never landed" — an

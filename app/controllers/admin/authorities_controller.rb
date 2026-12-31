@@ -396,8 +396,10 @@ module Admin
         # CLAIM THE ROW BEFORE THE WIRE GOES OUT, recording what is about to go
         # out in the same statement. `pending?` above is a READ; two concurrent
         # requests both pass it and both broadcast. See
-        # PendingTransaction#claim_for_broadcast!.
-        unless @tx.claim_for_broadcast!(signature)
+        # PendingTransaction#claim_for_broadcast!. The claim also records a
+        # ceiling on the block height the wire can land in (nil when the
+        # height cannot be read; Reconcile then records one on its first read).
+        unless @tx.claim_for_broadcast!(signature, last_valid_block_height: OnchainSendVerdict.blockhash_ceiling(vault.client))
           raise "This eviction is already being broadcast (it is now #{@tx.status}) — " \
                 "read the signer set back rather than sending a second rotation."
         end
@@ -478,13 +480,14 @@ module Admin
         signature = @tx.tx_signature
         status = vault.client.confirm_transaction(signature).dig("value", 0)
 
+        nonce_advanced = false
         if status.nil? && (nonce = self.class.console_nonce_of(@tx))
-          status, held = reconcile_nonce_wire(signature, nonce)
+          status, held, nonce_advanced = reconcile_nonce_wire(signature, nonce)
           next redirect_to(admin_authorities_path, notice: held) if held
         end
 
         notice =
-          case @tx.reconcile_broadcast!(status)
+          case @tx.reconcile_broadcast!(status, vault: vault, nonce_advanced: nonce_advanced)
           when :landed
             "This rotation LANDED on chain (#{signature}). Read the signer set back to see " \
             "what the vault holds now; it will not be re-broadcast."
@@ -1003,30 +1006,32 @@ module Admin
                               "so these signatures cannot be sent. Nothing was sent; sign again."
     end
 
-    # A NONCE WIRE DOES NOT LAPSE. A recent-blockhash wire with no status five
-    # minutes after its broadcast can never land; a nonce wire can, for as long
-    # as its nonce holds the value it was built on. So "never landed" is only
-    # proved once the nonce has moved: past the lapse, the server advances it
-    # (it is the authority) and reads the signature again, and only then does
-    # the ordinary verdict run. Returns [status, held_notice]; a held notice
-    # means the row stays claimed.
+    # A NONCE WIRE DOES NOT LAPSE. A recent-blockhash wire is dead once the
+    # finalized block height is past its last valid height; a nonce wire can
+    # land for as long as its nonce holds the value it was built on. So "never
+    # landed" is only proved once the nonce has moved: past the floor, the
+    # server advances it (it is the authority) and reads the signature again,
+    # and only then does the verdict run, told that the nonce has moved
+    # (PendingTransaction#reconcile_broadcast!, `nonce_advanced:`). Returns
+    # [status, held_notice, nonce_advanced]; a held notice means the row stays
+    # claimed.
     def reconcile_nonce_wire(signature, nonce)
-      return [nil, nil] unless @tx.blockhash_lapsed?
+      return [nil, nil, false] unless @tx.blockhash_lapsed?
 
       current = console_nonce.current_value(nonce["pubkey"])
       if current.nil?
         return [nil, "The console nonce #{nonce['pubkey']} could not be read, so this rotation may still land. " \
-                     "It stays claimed; reconcile again shortly."]
+                     "It stays claimed; reconcile again shortly.", false]
       end
       if current == nonce["value"]
         console_nonce.advance!(nonce["pubkey"])
         current = console_nonce.current_value(nonce["pubkey"])
         if current.nil? || current == nonce["value"]
           return [nil, "The console nonce did not advance, so this rotation may still land. It stays claimed; " \
-                       "reconcile again shortly."]
+                       "reconcile again shortly.", false]
         end
       end
-      [vault.client.confirm_transaction(signature).dig("value", 0), nil]
+      [vault.client.confirm_transaction(signature).dig("value", 0), nil, true]
     end
 
     # Build a SignerRotation from a fresh chain read. Everything about the shape

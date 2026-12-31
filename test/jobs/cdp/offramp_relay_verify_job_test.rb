@@ -18,8 +18,9 @@ class Cdp::OfframpRelayVerifyJobTest < ActiveJob::TestCase
     }.merge(attrs))
   end
 
-  def run_job(row, statuses: {}, status_raises: nil)
-    client = FakeSolanaClient.new(statuses, status_raises: status_raises)
+  # `block_height:` is the getBlockHeight answer; nil makes the read fail.
+  def run_job(row, statuses: {}, status_raises: nil, block_height: nil)
+    client = FakeSolanaClient.new(statuses, status_raises: status_raises, block_height: block_height)
     Solana::Client.stub :new, ->(*) { client } do
       Cdp::OfframpRelayVerifyJob.perform_now(ramp_id: row.id)
     end
@@ -53,12 +54,13 @@ class Cdp::OfframpRelayVerifyJobTest < ActiveJob::TestCase
 
   test "a failed or expired send is left for the user's own retry: nothing is rewound, built or sent" do
     failed = ramp
-    expired = ramp(sent_signature: "RelayedSig333", broadcast_at: 6.minutes.ago)
+    expired = ramp(sent_signature: "RelayedSig333", broadcast_at: 6.minutes.ago, last_valid_block_height: 1_000)
+    final_error = { "err" => { "InstructionError" => [0, "Custom"] }, "confirmationStatus" => "confirmed" }
 
     assert_no_enqueued_jobs do
-      client = run_job(failed, statuses: { "RelayedSig222" => { "err" => { "InstructionError" => [0, "Custom"] } } })
+      client = run_job(failed, statuses: { "RelayedSig222" => final_error })
       assert_empty client.sent_transactions
-      client = run_job(expired)
+      client = run_job(expired, block_height: 1_001)
       assert_empty client.sent_transactions
     end
 
@@ -66,6 +68,23 @@ class Cdp::OfframpRelayVerifyJobTest < ActiveJob::TestCase
     assert_equal "RelayedSig222", failed.sent_signature
     assert_equal 0, failed.failed_send_count, "the counted re-arm belongs to the cosign the user asks for"
     assert expired.reload.sending?
+  end
+
+  # Neither is a verdict, so the job keeps asking: an error seen only at
+  # processed, and silence past five minutes with no proof from the chain.
+  test "an error at processed, or silence the chain has not proved dead, is asked about again" do
+    forked = ramp
+    silent = ramp(sent_signature: "RelayedSig333", broadcast_at: 6.minutes.ago, last_valid_block_height: 1_000)
+    processed_error = { "err" => { "InstructionError" => [0, "Custom"] }, "confirmationStatus" => "processed" }
+
+    assert_enqueued_with(job: Cdp::OfframpRelayVerifyJob, args: [{ ramp_id: forked.id }]) do
+      run_job(forked, statuses: { "RelayedSig222" => processed_error }, block_height: 9_999)
+    end
+    [nil, 1_000].each do |height|
+      assert_enqueued_with(job: Cdp::OfframpRelayVerifyJob, args: [{ ramp_id: silent.id }]) do
+        run_job(silent, block_height: height)
+      end
+    end
   end
 
   test "it stops asking once the send window and its grace have passed" do

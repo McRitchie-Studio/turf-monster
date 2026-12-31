@@ -40,12 +40,14 @@ class Cdp::OfframpSendJobTest < ActiveJob::TestCase
 
   # Vault fake wired so the destination resolves (to_address is a USDC token
   # account) and the balance covers a $19 sell by default.
-  def fake_vault(usdc_balance: 100, account_infos: nil, signature_statuses: {}, send_raises: nil)
+  # `block_height:` is the getBlockHeight answer; nil makes the read fail.
+  def fake_vault(usdc_balance: 100, account_infos: nil, signature_statuses: {}, send_raises: nil, block_height: nil)
     FakeVault.new(
       usdc_balance: usdc_balance,
       account_infos: account_infos || { @to_address => token_account_info },
       signature_statuses: signature_statuses,
-      send_raises: send_raises
+      send_raises: send_raises,
+      block_height: block_height
     )
   end
 
@@ -230,17 +232,63 @@ class Cdp::OfframpSendJobTest < ActiveJob::TestCase
     assert enqueued_jobs.any? { |j| j[:job] == Cdp::OfframpSendJob }, "fresh attempt enqueued"
   end
 
-  test "verify path: a signature absent past the blockhash window (anchored on BROADCAST time) is verified-dead and reset" do
-    ramp = create_ramp(status: "sending", sent_signature: "SigX",
+  test "verify path: a signature absent with the chain past its last valid block height is verified-dead and reset" do
+    ramp = create_ramp(status: "sending", sent_signature: "SigX", last_valid_block_height: 1_000,
                        confirmed_at: 6.minutes.ago, broadcast_at: 6.minutes.ago)
-    vault = fake_vault # signature never appears
+    vault = fake_vault(block_height: 1_001) # signature never appears
 
     perform_with(vault, ramp)
 
     ramp.reload
     assert ramp.cdp_created?
     assert_nil ramp.sent_signature
+    assert_nil ramp.last_valid_block_height, "the dead attempt's ceiling is cleared with it"
     assert_empty vault.client.sent_transactions
+  end
+
+  # THE WALL CLOCK IS NOT THE PROOF. A managed-wallet send the house signed
+  # is rebuilt and signed again by the reset, so a wrong "dead" is a second
+  # transfer of the player's USDC.
+  test "verify path: past five minutes with the height unread or not yet past is ambiguous: never reset" do
+    [nil, 999, 1_000].each do |height|
+      ramp = create_ramp(status: "sending", sent_signature: "SigX", last_valid_block_height: 1_000,
+                         confirmed_at: 1.hour.ago, broadcast_at: 1.hour.ago)
+      vault = fake_vault(block_height: height)
+
+      perform_with(vault, ramp)
+
+      ramp.reload
+      assert ramp.sending?, "block height #{height.inspect}"
+      assert_equal "SigX", ramp.sent_signature
+      assert_empty vault.offramp_build_calls, "must not rebuild"
+      assert_empty vault.client.sent_transactions, "must not re-send"
+    end
+  end
+
+  test "verify path: an error seen only at processed is ambiguous: never reset" do
+    ramp = create_ramp(status: "sending", sent_signature: "SigX", last_valid_block_height: 1_000, broadcast_at: 1.hour.ago)
+    forked = { "err" => { "InstructionError" => [0, "Custom"] }, "confirmationStatus" => "processed" }
+    vault = fake_vault(signature_statuses: { "SigX" => forked }, block_height: 9_999)
+
+    perform_with(vault, ramp)
+
+    ramp.reload
+    assert ramp.sending?, "the error is on a block that can still be dropped"
+    assert_equal "SigX", ramp.sent_signature
+    assert_equal 0, ramp.failed_send_count
+    assert_empty vault.offramp_build_calls
+    assert_empty vault.client.sent_transactions
+    assert enqueued_jobs.any? { |j| j[:job] == Cdp::OfframpSendJob }, "re-verify scheduled"
+  end
+
+  test "the send records a ceiling on the block height it can land in" do
+    ramp = create_ramp
+    vault = fake_vault(block_height: 4_000)
+
+    perform_with(vault, ramp)
+
+    ceiling = 4_000 + OnchainSendVerdict::BLOCKHASH_LIFETIME_BLOCKS + OnchainSendVerdict::BLOCKHASH_CEILING_MARGIN
+    assert_equal ceiling, ramp.reload.last_valid_block_height
   end
 
   test "verify path: an old confirmed_at with a FRESH broadcast is ambiguous — never reset (double-send window)" do
@@ -273,6 +321,117 @@ class Cdp::OfframpSendJobTest < ActiveJob::TestCase
     assert ramp.sending?, "no anchor = ambiguous, not dead"
     assert_equal "SigX", ramp.sent_signature
     assert_empty vault.client.sent_transactions
+  end
+
+  # ── ONE ROW, TWO VERIFY CHAINS ──────────────────────────────────────────
+  #
+  # Two confirm_send POSTs leave two verify chains on one row. A run reads
+  # the chain up to three times between loading the row and acting, and the
+  # other chain can rewind the dead send and claim a new one in that gap.
+  # The verdict is about the signature the run loaded, and every write must
+  # be conditional on the row still holding it. (The reviewer's probe.)
+
+  # While this run reads the block height, the rival chain rewinds the dead
+  # SigA and its retry claims SigB.
+  def rival_resends_during_height_read(vault, ramp)
+    client = vault.client
+    original = client.method(:get_block_height)
+    done = false
+    client.define_singleton_method(:get_block_height) do |commitment: "confirmed"|
+      unless done
+        done = true
+        rival = CdpRampTransaction.find(ramp.id)
+        rival.reset_failed_send!("SigA")
+        rival.mark_sending!("SigB", last_valid_block_height: 50_000)
+      end
+      original.call(commitment: commitment)
+    end
+  end
+
+  def assert_sig_b_untouched(ramp, vault)
+    ramp.reload
+    assert ramp.sending?, "the rival's send is still the row's send"
+    assert_equal "SigB", ramp.sent_signature, "the run judged SigA; SigB was never judged and can still land"
+    assert_equal 50_000, ramp.last_valid_block_height
+    assert ramp.broadcast_at.present?
+    assert_empty enqueued_jobs.select { |j| j[:job] == Cdp::OfframpSendJob }, "the run that lost queues no retry"
+    assert_empty vault.offramp_build_calls
+    assert_empty vault.client.sent_transactions
+  end
+
+  test "verify race: never_landed for SigA does not wipe SigB, which a rival run sent meanwhile" do
+    ramp = create_ramp(status: "sending", sent_signature: "SigA", last_valid_block_height: 1_000,
+                       confirmed_at: 6.minutes.ago, broadcast_at: 6.minutes.ago)
+    vault = fake_vault(block_height: 1_001)
+    rival_resends_during_height_read(vault, ramp)
+
+    perform_with(vault, ramp)
+
+    assert_sig_b_untouched(ramp, vault)
+  end
+
+  test "verify race: a failure of SigA seen on the re-read does not wipe SigB either" do
+    ramp = create_ramp(status: "sending", sent_signature: "SigA", last_valid_block_height: 1_000,
+                       confirmed_at: 6.minutes.ago, broadcast_at: 6.minutes.ago)
+    failed = { "err" => { "InstructionError" => [0, "Custom"] }, "confirmationStatus" => "finalized" }
+    vault = fake_vault(signature_statuses: { "SigA" => ->(read) { read >= 2 ? failed : nil } }, block_height: 1_001)
+    rival_resends_during_height_read(vault, ramp)
+
+    perform_with(vault, ramp)
+
+    assert_sig_b_untouched(ramp, vault)
+  end
+
+  test "verify race: a landing proved for SigA is not recorded on a row that now names SigB" do
+    ramp = create_ramp(status: "sending", sent_signature: "SigA", last_valid_block_height: 1_000,
+                       confirmed_at: 6.minutes.ago, broadcast_at: 6.minutes.ago)
+    landed = { "err" => nil, "confirmationStatus" => "finalized" }
+    vault = fake_vault(signature_statuses: { "SigA" => ->(read) { read >= 2 ? landed : nil } }, block_height: 1_001)
+    rival_resends_during_height_read(vault, ramp)
+
+    perform_with(vault, ramp)
+
+    assert_sig_b_untouched(ramp, vault)
+  end
+
+  # THE VERDICT CARRIES ITS STATUS. The first read is absent, the chain is
+  # past the ceiling, and the SECOND read shows the send failed at finalized.
+  # The job used to log the error off the first (nil) status and raise before
+  # it reset anything.
+  test "verify path: a failure seen only on the re-read resets and queues one retry, with no raise" do
+    ramp = create_ramp(status: "sending", sent_signature: "SigX", last_valid_block_height: 1_000,
+                       confirmed_at: 6.minutes.ago, broadcast_at: 6.minutes.ago)
+    failed = { "err" => { "InstructionError" => [0, "Custom"] }, "confirmationStatus" => "finalized" }
+    vault = fake_vault(signature_statuses: { "SigX" => ->(read) { read >= 2 ? failed : nil } }, block_height: 1_001)
+
+    assert_nothing_raised { perform_with(vault, ramp) }
+
+    ramp.reload
+    assert ramp.cdp_created?
+    assert_nil ramp.sent_signature
+    assert_equal 1, enqueued_jobs.count { |j| j[:job] == Cdp::OfframpSendJob }, "one re-guarded attempt"
+    assert_empty vault.client.sent_transactions
+  end
+
+  # Two runs both loaded the row as cdp_created and both built a wire. The
+  # claim is one conditional UPDATE: the second answers false, so its wire is
+  # never broadcast.
+  test "send race: a row a rival claimed while this run was building is not claimed or sent again" do
+    ramp = create_ramp
+    vault = fake_vault(block_height: 4_000)
+    original = vault.method(:build_user_usdc_transfer)
+    vault.define_singleton_method(:build_user_usdc_transfer) do |**kwargs|
+      CdpRampTransaction.find(ramp.id).mark_sending!("RivalSig", last_valid_block_height: 7_000)
+      original.call(**kwargs)
+    end
+
+    perform_with(vault, ramp)
+
+    ramp.reload
+    assert ramp.sending?
+    assert_equal "RivalSig", ramp.sent_signature, "the rival's claim stands"
+    assert_equal 7_000, ramp.last_valid_block_height
+    assert_empty vault.client.sent_transactions, "the wire that lost the claim never leaves"
   end
 
   test "no-ops on missing, sent, and terminal rows" do

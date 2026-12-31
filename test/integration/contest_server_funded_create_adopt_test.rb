@@ -21,13 +21,22 @@ class ContestServerFundedCreateAdoptTest < ActiveSupport::TestCase
   # raises from sendTransaction regardless.
   class ChainRpc
     attr_reader :sends
+    attr_accessor :block_height
 
-    def initialize(landed:, send_raises:, simulation: { "err" => nil })
+    def initialize(landed:, send_raises:, simulation: { "err" => nil }, block_height: 1_000)
       @landed = landed
       @send_raises = send_raises
       @simulation = simulation
+      @block_height = block_height
       @sends = 0
       @accounts = {}
+    end
+
+    # nil is a node that cannot answer its height.
+    def get_block_height(**)
+      raise Solana::Client::RpcError, "getBlockHeight failed" if @block_height.nil?
+
+      @block_height
     end
 
     def get_latest_blockhash(**) = BLOCKHASH
@@ -99,11 +108,41 @@ class ContestServerFundedCreateAdoptTest < ActiveSupport::TestCase
     assert_raises(Contest::OnchainCreateUncertain) { run_create(contest, vault) }
     assert_equal "pending", contest.reload.status, "not adopted (nothing is there) and not deleted (it may still land)"
 
+    ceiling = contest.onchain_last_valid_block_height
+    assert_equal 1_000 + OnchainSendVerdict::BLOCKHASH_LIFETIME_BLOCKS + OnchainSendVerdict::BLOCKHASH_CEILING_MARGIN, ceiling,
+                 "the first read after the send records the height the create can last land in"
+
     travel 15.minutes do
+      # Fifteen minutes of silence is not a miss: height unread, then AT the ceiling.
+      [nil, ceiling].each do |height|
+        rpc.block_height = height
+        stats = Contests::PendingReconciler.run(vault: vault)
+        assert_equal 1, stats[:skipped], "block height #{height.inspect}: the create may still land"
+        assert Contest.exists?(contest.id)
+      end
+
+      rpc.block_height = ceiling + 1
       stats = Contests::PendingReconciler.run(vault: vault)
-      assert_equal 1, stats[:deleted], "no PDA and the signature still unseen past its blockhash window"
+      assert_equal 1, stats[:deleted], "no PDA, the signature still unseen, and the chain past its last valid height"
     end
     assert_not Contest.exists?(contest.id)
+  end
+
+  # The write-ahead stamp is update_columns, so the before_save that clears a
+  # ceiling when the signature changes does not run for it. The stamp clears
+  # the ceiling itself: a ceiling left from an earlier wire would let the
+  # sweep call THIS create dead while it can still land.
+  test "the write-ahead stamp drops a ceiling left by an earlier wire; the new create gets its own" do
+    contest = new_contest("stale-create-ceiling")
+    contest.update_columns(onchain_last_valid_block_height: 5)
+    rpc = ChainRpc.new(landed: false, send_raises: http_error(503))
+
+    assert_raises(Contest::OnchainCreateUncertain) { run_create(contest, vault_on(rpc)) }
+
+    contest.reload
+    assert contest.onchain_tx_signature.present?
+    assert_equal 1_000 + OnchainSendVerdict::BLOCKHASH_LIFETIME_BLOCKS + OnchainSendVerdict::BLOCKHASH_CEILING_MARGIN,
+                 contest.onchain_last_valid_block_height, "the old wire's ceiling (5) must not survive the new signature"
   end
 
   test "CONTROL — a refused simulation deletes the row and sends nothing" do

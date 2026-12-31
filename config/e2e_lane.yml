@@ -1418,7 +1418,11 @@
 # (TestController#stage_operator_chain) with every browser JSON-RPC request answered 403 and
 # none made; four more hold that a refused, failed, unread or signed-out send is shown as the
 # state it is. Chromium, no skip. Derived with bin/e2e-lane-derive --write.
-total_specs: 647
+# 647 -> 648 (send-verdict-needs-confirmed): one spec in e2e/offramp_house_pays_fee.spec.js. A
+# Phantom cash-out reloaded at "settling" whose send the server calls failed or expired returns
+# to the send step with the server's sentence; a send that can still land stays put. It drives
+# the modal's own component. Chromium, no skip. Derived with bin/e2e-lane-derive --write.
+total_specs: 648
 # The @devnet specs, all of them in e2e/devnet-smoke.spec.js, excluded from the PR lane by
 # `--grep-invert "@devnet"` because they need funded devnet wallets: the secrets
 # SOLANA_BOT_KEY and MACK_DEVNET_KEY (never literals; test/lib/committed_secret_key_guard_test.rb).
@@ -1866,7 +1870,9 @@ allowed_skips: 4
 # chromium, no skip.
 # 618 -> 626 (turf-admin-pause-server-broadcast): the eight specs beside total_specs above;
 # chromium, no skip.
-executed: 626
+# 626 -> 627 (send-verdict-needs-confirmed): the one spec beside total_specs above; chromium,
+# no skip.
+executed: 627
 # The ONE sanctioned exclusion. bin/e2e-executed-set-check refuses any executed spec whose
 # title carries this tag, and test/lib/ci_workflow_triggers_test.rb pins the CI command to
 # this EXACT value — so widening the filter to `@devnet|something` is a test failure, not a

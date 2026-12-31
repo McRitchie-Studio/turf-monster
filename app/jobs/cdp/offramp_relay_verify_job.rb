@@ -15,6 +15,8 @@ module Cdp
   #   expired    transfer, and the next cosign counts the failure and re-arms
   #              the row (OfframpSendsController#rearm_verdict).
   #   ambiguous  ask again shortly, until the send window plus a grace period.
+  #              An error seen only at `processed` is here, and so is a send
+  #              with no status while the block height cannot prove it dead.
   class OfframpRelayVerifyJob < ApplicationJob
     queue_as :default
 
@@ -34,16 +36,27 @@ module Cdp
       return unless ramp&.offramp? && ramp.wallet_web3?
       return unless ramp.sending? && ramp.sent_signature.present?
 
-      read, status = Solana::SignedRelay.new.read_status(ramp.sent_signature)
-      verdict = read ? ramp.send_verdict(status) : :ambiguous
+      relay = Solana::SignedRelay.new
+      signature = ramp.sent_signature
+      read, status = relay.read_status(signature)
+      verdict =
+        if read
+          ramp.chain_send_verdict(status, client: relay.chain_client) { relay.reread_status(signature) }
+        else
+          :ambiguous
+        end
 
       case verdict
       when :landed
-        ramp.mark_sent!(ramp.sent_signature)
-        OfframpPollJob.schedule_initial(ramp)
-        Rails.logger.info("[cdp][relay] #{ramp.partner_user_ref} confirmed on chain sig=#{ramp.sent_signature}")
+        # Recorded only on the row that still names the signature judged
+        # (CdpRampTransaction#mark_sent! is conditional on it). A row that
+        # moved on was settled by whoever moved it.
+        if ramp.mark_sent!(signature)
+          OfframpPollJob.schedule_initial(ramp)
+          Rails.logger.info("[cdp][relay] #{ramp.partner_user_ref} confirmed on chain sig=#{signature}")
+        end
       when :failed, :never_landed
-        Rails.logger.warn("[cdp][relay] #{ramp.partner_user_ref} sig=#{ramp.sent_signature} #{verdict}; awaiting the user's retry")
+        Rails.logger.warn("[cdp][relay] #{ramp.partner_user_ref} sig=#{signature} #{verdict}; awaiting the user's retry")
       else
         self.class.schedule(ramp) if window_open?(ramp)
       end

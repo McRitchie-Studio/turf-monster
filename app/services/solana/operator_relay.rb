@@ -41,12 +41,16 @@ module Solana
     # What the operator is told. Every state is a statement of fact:
     #
     #   not_sent          nothing left this server
-    #   sent_unconfirmed  the node took the wire; the chain has no verdict yet
+    #   sent_unconfirmed  the node took the wire; the chain has no FINAL verdict
+    #                     yet. An error seen only at `processed` is here, with
+    #                     the error shown: "failed (not final)"
     #   send_unclear      the send got no clean answer; the wire MAY be on its
     #                     way (Solana::SignedRelay::Broadcast)
-    #   confirmed         landed without an error
-    #   failed            landed WITH an error; `err` is the chain's own
-    #   expired           never landed, and its blockhash no longer can
+    #   confirmed         landed without an error, at confirmed or finalized
+    #   failed            landed WITH an error, at confirmed or finalized;
+    #                     `err` is the chain's own
+    #   expired           never landed, and the finalized block height is past
+    #                     its last valid height, so it no longer can
     #   status_unread     the status read failed; this says nothing about the
     #                     transaction
     STATES = %w[not_sent sent_unconfirmed send_unclear confirmed failed expired status_unread].freeze
@@ -80,7 +84,9 @@ module Solana
                     "The status below is read from the chain.",
       confirmed: "CONFIRMED on chain.",
       failed: "FAILED on chain. The transaction landed and the program returned an error.",
-      expired: "NEVER LANDED. The blockhash has lapsed, so this transaction can no longer land.",
+      failed_not_final: "FAILED (NOT FINAL). The chain shows an error for this transaction, but not at a confirmed block yet. " \
+                        "It is not a final answer: the transaction may still land.",
+      expired: "NEVER LANDED. The chain is past this transaction's last valid block height, so it can no longer land.",
       pending: "UNCONFIRMED. The chain has not confirmed this transaction yet.",
       status_unread: "STATUS UNREAD. The RPC provider did not answer, so this says nothing about the transaction."
     }.freeze
@@ -97,7 +103,12 @@ module Solana
     # `fee_payer` is the address of the key that signed the build. It is
     # recorded here, where the builder has just used that key, so that the
     # relay never has to load one to learn its address.
-    def self.issue(action:, wire:, admin_id:, facts:, now: Time.current)
+    #
+    # `last_valid_block_height` is a ceiling on the block height the wire can
+    # land in (OnchainSendVerdict.blockhash_ceiling, read by the caller after
+    # the build), or nil. #status calls a transaction NEVER LANDED only when
+    # the finalized height is past it; a ticket with none never reads expired.
+    def self.issue(action:, wire:, admin_id:, facts:, now: Time.current, last_valid_block_height: nil)
       raise ArgumentError, "unknown operator action #{action.inspect}" unless ACTIONS.include?(action.to_s)
       signature =
         begin
@@ -109,7 +120,7 @@ module Solana
 
       verifier.generate(
         { "action" => action.to_s, "wire" => wire, "admin_id" => admin_id, "facts" => facts.deep_stringify_keys,
-          "built_at" => now.to_f },
+          "built_at" => now.to_f, "last_valid_block_height" => last_valid_block_height }.compact,
         expires_in: STATUS_WINDOW
       )
     end
@@ -324,17 +335,44 @@ module Solana
       raise Refused.new(:ticket_facts, "#{MESSAGES[:ticket]} (#{e.class})")
     end
 
+    # A ticket judged by the one verdict every send reads (OnchainSendVerdict).
+    # It holds no row: the floor is measured from the build, and the ceiling
+    # is the one sealed into the ticket, so nothing is recorded here.
+    TicketSend = Struct.new(:ticket) do
+      include OnchainSendVerdict
+
+      def broadcast_at = Time.zone.at(ticket.fetch("built_at"))
+      def send_last_valid_block_height = ticket["last_valid_block_height"]
+      def send_ceiling_recordable? = false
+    end
+
+    # DISPLAY ONLY: nothing is rewound or rebuilt on this answer. It still
+    # says only what is final. An error seen at `processed` can be dropped
+    # with its fork, so it is shown as unconfirmed, with the error, until the
+    # chain confirms it. NEVER LANDED needs the finalized block height past
+    # the ticket's ceiling; with no readable height it stays unconfirmed.
     def chain_outcome(chain, signature, ticket)
-      if chain && chain["err"].nil? && %w[confirmed finalized].include?(chain["confirmationStatus"])
+      # The error shown is the JUDGED status's (OnchainSendVerdict::Judgment):
+      # when the first read was absent the verdict comes from the second, and
+      # `chain` is then nil.
+      judged = TicketSend.new(ticket).judge_send(chain, client: client) { relay.reread_status(signature) }
+      err = judged.err
+      case judged.verdict
+      when :landed
         Outcome.new(state: :confirmed, signature: signature, message: MESSAGES[:confirmed])
-      elsif chain && chain["err"]
-        Rails.logger.warn("[operator-relay] #{ticket['action']} #{signature} failed on chain err=#{chain['err'].inspect.to_s[0, 200]}")
-        Outcome.new(state: :failed, signature: signature, message: MESSAGES[:failed], err: chain["err"],
-                    detail: ErrorDetail.for(chain["err"]))
-      elsif chain.nil? && Time.current.to_f > ticket.fetch("built_at") + LAPSE
+      when :failed
+        Rails.logger.warn("[operator-relay] #{ticket['action']} #{signature} failed on chain err=#{err.inspect.to_s[0, 200]}")
+        Outcome.new(state: :failed, signature: signature, message: MESSAGES[:failed], err: err,
+                    detail: ErrorDetail.for(err))
+      when :never_landed
         Outcome.new(state: :expired, signature: signature, message: MESSAGES[:expired])
       else
-        Outcome.new(state: :sent_unconfirmed, signature: signature, message: MESSAGES[:pending])
+        if err
+          Outcome.new(state: :sent_unconfirmed, signature: signature, message: MESSAGES[:failed_not_final],
+                      err: err, detail: ErrorDetail.for(err))
+        else
+          Outcome.new(state: :sent_unconfirmed, signature: signature, message: MESSAGES[:pending])
+        end
       end
     end
   end

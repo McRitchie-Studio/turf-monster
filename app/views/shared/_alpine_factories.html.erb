@@ -1148,7 +1148,28 @@
         } else if (p.step === "send" && (data.status === "sent" || (data.status === "sending" && !this._ownsSend()))) {
           // Send made elsewhere (another tab / the return page) — follow it.
           this._setStep("settling");
+        } else if (p.step === "settling" && data.status === "sending" && this.walletWeb3) {
+          this._checkSettlingSend();
         }
+      },
+      // A Phantom cash-out opened at "settling" (a reload, the return page)
+      // whose row still reads `sending`: ask the server what became of the
+      // send. When the chain says it is dead (failed at a confirmed block, or
+      // past its last valid block height) the row would otherwise sit here
+      // until the cash-out window ends, with no message and no button. Go
+      // back to the send step with the server's sentence, where the retry is.
+      // "pending" and every failed request change nothing: the poll asks again.
+      async _checkSettlingSend() {
+        if (this._settlingSendBusy) return;
+        this._settlingSendBusy = true;
+        try {
+          var answer = await this._post("/cdp/offramp/send_status", { partner_user_ref: this.props.partnerUserRef });
+          if (answer && (answer.state === "failed" || answer.state === "expired") && this.props.step === "settling") {
+            this.props.sendError = answer.message || "The transfer did not complete. Please start the cash-out again.";
+            this._setStep("send");
+          }
+        } catch (e) { /* not an answer — keep polling */ }
+        this._settlingSendBusy = false;
       },
       // Is the `sending` this poll reads THIS TAB's own send? Then the send
       // step stays: phantomSend moves on itself once the server confirms, and
