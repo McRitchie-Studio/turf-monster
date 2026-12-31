@@ -39,7 +39,13 @@ class PendingTransaction < ApplicationRecord
   # `pending` alone was 11 on production the day the badge was built, and 10 of
   # those were dead `enter_contest` rows from June and July. A badge that cries
   # wolf on its first day never gets looked at again.
-  scope :awaiting_signature, -> { pending.where(stale: false) }
+  scope :awaiting_signature, -> { operator_queue.pending.where(stale: false) }
+
+  # Rows a PLAYER's own wallet signs and the server only relays: a
+  # self-custody username rename (Usernames::Rename). No operator cosigns one,
+  # so they are kept out of the treasury queue and its badge.
+  PLAYER_RELAY_TX_TYPES = %w[set_username].freeze
+  scope :operator_queue, -> { where.not(tx_type: PLAYER_RELAY_TX_TYPES) }
 
   def name_slug
     id ? "ptx-#{id}" : "ptx-tmp-#{SecureRandom.hex(8)}"

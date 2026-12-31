@@ -5,8 +5,8 @@ module Admin
                                                    :complete_with_platform]
 
     def index
-      @pending = PendingTransaction.order(created_at: :desc)
-      @pending_count = PendingTransaction.pending.count
+      @pending = PendingTransaction.operator_queue.order(created_at: :desc)
+      @pending_count = PendingTransaction.operator_queue.pending.count
       # The named cosigner slot every builder reserves, and the wallets that
       # may fill an EXTRA slot: the vault's signer set minus the server's admin
       # key and minus the named cosigner, both of which are already spent.

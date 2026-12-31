@@ -262,6 +262,8 @@ Rails.application.routes.draw do
     patch :set_inviter
     post :update_username   # on-chain username edit (custodial server-signs / Phantom co-signs)
     post :confirm_username  # Phantom: confirm the co-signed set_username TX
+    post :relay_username    # self-custody: the server broadcasts the wallet-signed rename
+    post :username_status   # self-custody: the server reads what became of that rename
     get :session_state, defaults: { format: :json } # visibilitychange rehydrate
     get :session_refresh, defaults: { format: :json } # on-chain state for refreshSession()
     # OPSEC-007: removed `patch :update_level` — client-supplied seeds_total.

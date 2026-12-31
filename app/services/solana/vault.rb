@@ -1647,6 +1647,16 @@ module Solana
       ]
     end
 
+    # The set_username instruction data for a name: discriminator, the
+    # 32-byte name, the 32-byte folded name key. One definition, because the
+    # builders below write it and the rename relay and Solana::TxVerifier
+    # compare a signed or landed transaction against it byte for byte.
+    def set_username_instruction_data(username)
+      (Transaction.anchor_discriminator("set_username").to_s.b +
+        username_bytes32(username).b +
+        username_name_key(username).b)
+    end
+
     # Server-signed set_username for custodial users (web2).
     #
     # The wallet is WRITABLE from v0.26: it pays rent for its own name record
@@ -1657,9 +1667,7 @@ module Solana
       user_pda, _ = user_account_pda(wallet_address)
       wallet_bytes = Keypair.decode_base58(wallet_address)
 
-      data = Transaction.anchor_discriminator("set_username") +
-             username_bytes32(username) +
-             username_name_key(username)
+      data = set_username_instruction_data(username)
 
       tx = build_tx(admin)
       tx.add_signer(user_keypair)
@@ -1681,9 +1689,7 @@ module Solana
       user_pda, _ = user_account_pda(wallet_address)
       wallet_bytes = Keypair.decode_base58(wallet_address)
 
-      data = Transaction.anchor_discriminator("set_username") +
-             username_bytes32(username) +
-             username_name_key(username)
+      data = set_username_instruction_data(username)
 
       serialized = build_partial_signed(
         accounts: [

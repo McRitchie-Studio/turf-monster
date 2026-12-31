@@ -285,6 +285,38 @@ class Rack::Attack
     req.ip if req.post? && req.path == "/account/update_username"
   end
 
+  ### Throttle: the wallet relay endpoints — a paid RPC and a broadcast
+  # Since turf-wallet-flows-server-broadcast the browser makes no Solana RPC
+  # call: it posts a wallet-signed wire and the SERVER sends it and reads its
+  # fate through the app's keyed provider. So each of these requests can spend
+  # a provider call, and a relay can spend the house's fee (the admin is the
+  # fee payer on a rename wire). A new POST route defaults to EXEMPT here,
+  # which is how such a surface ships uncapped.
+  #
+  #   relay   one per rename, retried by hand at most a few times: 10 a minute.
+  #   status  the page polls every 2 seconds while it waits: 60 a minute, and
+  #           the cash-out's poll shares the shape.
+  #
+  # Keyed per user like the cash-out cosign above, IP as the fallback. The
+  # controllers add a per-WALLET count beside it (Solana::RelayThrottle),
+  # which this layer cannot key on. Each flow's state machine is the real
+  # bound: one built wire has one signature and can land once.
+  relay_user_key = lambda do |req|
+    session = req.env["rack.session"] || {}
+    user_id = session[Studio.session_key.to_s] || session[Studio.session_key]
+    (user_id || req.ip).to_s
+  end
+
+  throttle("wallet_relay/user", limit: 10, period: 1.minute) do |req|
+    relay_user_key.call(req) if req.post? && req.path == "/account/relay_username"
+  end
+
+  throttle("wallet_relay_status/user", limit: 60, period: 1.minute) do |req|
+    if req.post? && (req.path == "/account/username_status" || req.path == "/cdp/offramp/send_status")
+      relay_user_key.call(req)
+    end
+  end
+
   ### Throttle: TIER-1 general interactive writes (rate-limit epic, Phase 1)
   # A forgiving per-IP flood backstop on the bursty guest/player write actions.
   # STRICT allowlist: the matcher returns ip ONLY for these enumerated write
