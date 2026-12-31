@@ -17,7 +17,7 @@ class SiteFooterTest < ActionDispatch::IntegrationTest
   FOOTER = "footer[data-site-footer]".freeze
 
   # Every link the hand-built footer carried, by column, in its order, with its
-  # label and its target. Sixteen in all.
+  # label and its target. With the Marketing Kit, seventeen in all.
   def expected_columns
     {
       "Play" => [
@@ -40,12 +40,13 @@ class SiteFooterTest < ActionDispatch::IntegrationTest
         [ "Terms of Service", terms_path ],
         [ "Privacy Policy", privacy_path ],
         [ "Responsible Gaming", responsible_gaming_path ],
-        [ "State Eligibility", state_eligibility_path ]
+        [ "State Eligibility", state_eligibility_path ],
+        [ "Marketing Kit", studio_marketing_kit_path ]
       ]
     }
   end
 
-  test "the footer carries all sixteen links, in their columns, with their targets" do
+  test "the footer carries all seventeen links, in their columns, with their targets" do
     get about_path
     assert_response :success
 
@@ -60,7 +61,7 @@ class SiteFooterTest < ActionDispatch::IntegrationTest
         assert_equal expected_columns.fetch(heading), links,
                      "the #{heading} column must keep every label and target, in order"
       end
-      assert_equal 16, css_select("nav.ftr-col ul.ftr-list a").size
+      assert_equal 17, css_select("nav.ftr-col ul.ftr-list a").size
     end
   end
 
@@ -107,7 +108,7 @@ class SiteFooterTest < ActionDispatch::IntegrationTest
     assert_select "#{FOOTER} a[href=?]", state_eligibility_path
   end
 
-  # /tasks/turf-chat-takes-voice. The sixteen links above are what a visitor and a
+  # /tasks/turf-chat-takes-voice. The seventeen links above are what a visitor and a
   # player keep. An admin alone gets one more row: Turf has no column headed
   # Contact, so the engine adds one, last, holding the Chat link.
   test "an admin alone gets a Contact column with the Chat link" do
@@ -138,7 +139,7 @@ class SiteFooterTest < ActionDispatch::IntegrationTest
     assert_select FOOTER, count: 1
     assert_select "#{FOOTER} a[href=?]", agent_chat_page_path, count: 0
     assert_equal expected_columns.keys, css_select("nav.ftr-col .ftr-heading").map { |h| h.text.strip }
-    assert_equal 16, css_select("nav.ftr-col ul.ftr-list a").size
+    assert_equal 17, css_select("nav.ftr-col ul.ftr-list a").size
   end
 
   test "the landing funnel layout has no site footer" do

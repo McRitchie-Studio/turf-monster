@@ -523,7 +523,8 @@ Studio.configure do |config|
                        [ "Terms of Service", view.terms_path ],
                        [ "Privacy Policy", view.privacy_path ],
                        [ "Responsible Gaming", view.responsible_gaming_path ],
-                       [ "State Eligibility", view.state_eligibility_path ] ] ]
+                       [ "State Eligibility", view.state_eligibility_path ],
+                       [ "Marketing Kit", view.studio_marketing_kit_path ] ] ]
       ],
       legal: [ [ "Terms of Service", view.terms_path ],
                [ "Privacy Policy", view.privacy_path ],
