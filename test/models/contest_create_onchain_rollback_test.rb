@@ -184,12 +184,27 @@ class ContestCreateOnchainRollbackTest < ActiveSupport::TestCase
   test "an errored send the chain says FAILED is removed — a chain verdict, not the exception" do
     contest = new_contest("uncertain-failed")
     vault = ScriptedVault.new(raises: Solana::Client::RpcError.new("Transaction failed"), before_send: true,
-                              signature_statuses: { "SIG-uncertain-failed" => { "err" => { "InstructionError" => [0, "Custom"] } } })
+                              signature_statuses: { "SIG-uncertain-failed" => { "err" => { "InstructionError" => [0, "Custom"] },
+                                                                                "confirmationStatus" => "confirmed" } })
 
     error = assert_raises(RuntimeError) { with_vault(vault) { contest.create_onchain_with_rollback! } }
 
     assert_not Contest.exists?(contest.id)
     assert_match(/failed on chain/, error.message)
+  end
+
+  # send-verdict-needs-confirmed: an error seen only at `processed` sits on a
+  # block that can still be dropped, so the create may yet land. The row is
+  # the only Rails record of it and is held.
+  test "an errored send whose error is only at processed leaves the row held, never deleted" do
+    contest = new_contest("uncertain-forked")
+    vault = ScriptedVault.new(raises: Solana::Client::RpcError.new("Transaction failed"), before_send: true,
+                              signature_statuses: { "SIG-uncertain-forked" => { "err" => { "InstructionError" => [0, "Custom"] },
+                                                                                "confirmationStatus" => "processed" } })
+
+    assert_raises(Contest::OnchainCreateUncertain) { with_vault(vault) { contest.create_onchain_with_rollback! } }
+
+    assert_equal "pending", contest.reload.status
   end
 
   test "a chain that cannot be read leaves the row held, never deleted" do

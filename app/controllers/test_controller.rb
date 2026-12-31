@@ -418,6 +418,8 @@ class TestController < ApplicationController
   # It installs a live cache store, as #warm_entry_tokens does and for the same
   # reason; #reseed restores the configured one.
   def stage_reserves
+    return head :forbidden unless Rails.env.test? || Rails.env.development?
+
     require Rails.root.join("test/support/reserve_fixtures").to_s
     Rails.cache = ActiveSupport::Cache::MemoryStore.new if Rails.cache.is_a?(ActiveSupport::Cache::NullStore)
 

@@ -74,13 +74,8 @@
       <div class="card p-4 mb-6 border-green-500/30">
         <h2 class="text-lg font-bold text-heading mb-2">Unpause Vault</h2>
         <p class="text-secondary text-sm mb-4">
-          <%# The count is the unpause plan's own, the number the build below
-              reserves slots for. This sentence used to say "Same 2-of-3 auth
-              as pause", which stopped being true when unpause rose to three. %>
-          Restores on-chain entry operations. Unpause needs
-          <span data-test="unpause-signature-count"><%= @unpause_plan.required_signatures %></span>
-          vault signatures; pause needs 2. The server signs one, and each
-          other signature is a Phantom wallet's.
+          Restores on-chain entry operations. Unpause needs <span data-test="unpause-signature-count"><%= @unpause_plan.required_signatures %></span>
+          vault signatures; pause needs 2. The server signs one, and each other signature is a Phantom wallet's.
         </p>
 
         <form id="vault-unpause-form" class="space-y-4" data-studio-controller="vault-console" data-studio-action="submit->vault-console#hold">

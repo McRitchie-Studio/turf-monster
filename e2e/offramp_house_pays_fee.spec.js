@@ -372,4 +372,61 @@ test.describe("Phantom cash-out", () => {
 
     expect(refused).toEqual([]);
   });
+
+  // AFTER A RELOAD (send-verdict-needs-confirmed). A `sending` row opens the
+  // modal at "settling". When its send was dead, the step stayed there with
+  // no message and no button until the cash-out window ended. The status poll
+  // now asks /cdp/offramp/send_status from that step, and a `failed` or
+  // `expired` answer returns to the send step with the server's sentence.
+  // `pending` changes nothing: a send that can still land offers no retry.
+  test("a reloaded cash-out whose send is dead leaves settling for the send step", async ({ page }) => {
+    await page.goto("/");
+    await expect.poll(() => page.evaluate(() => typeof window.cdpRampFlow)).toBe("function");
+
+    await page.evaluate(() => {
+      const props = { flow: "sell", step: "settling", walletMode: "web3", partnerUserRef: "tm-cashout-reload" };
+      const flow = window.cdpRampFlow();
+      flow.$store = { modals: { current: () => ({ props }), advance: (patch) => Object.assign(props, patch) } };
+      flow._startPoll = () => {};
+      window.__flow = flow;
+      window.__flowProps = props;
+    });
+
+    let answer = { ok: true, state: "pending", message: "Waiting for Solana to confirm." };
+    let asks = 0;
+    await page.route("**/cdp/offramp/send_status", (route) => {
+      asks += 1;
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(answer) });
+    });
+    const poll = (status) => page.evaluate((s) => window.__flow._applyStatus({ status: s }), status);
+    const step = () => page.evaluate(() => window.__flowProps.step);
+
+    // 1. Still able to land: the server is asked, and nothing moves.
+    await poll("sending");
+    await expect.poll(() => asks).toBe(1);
+    expect(await step()).toBe("settling");
+    expect(await page.evaluate(() => window.__flowProps.sendError || "")).toBe("");
+
+    // 2. The chain says it is dead: back to the send step, with the sentence.
+    answer = { ok: true, state: "expired", message: "The transfer was not confirmed in time and no USDC was sent. Please start the cash-out again." };
+    await poll("sending");
+    await expect.poll(step).toBe("send");
+    expect(await page.evaluate(() => window.__flowProps.sendError)).toMatch(/start the cash-out again/);
+
+    // 3. And it stays there: the row still reads `sending`.
+    await poll("sending");
+    expect(await step()).toBe("send");
+
+    // 4. CONTROL: a managed-wallet cash-out at settling asks nothing.
+    const before = asks;
+    await page.evaluate(() => {
+      window.__flowProps.step = "settling";
+      window.__flowProps.walletMode = "web2";
+      window.__flowProps.sendError = "";
+    });
+    await poll("sending");
+    await page.waitForTimeout(200);
+    expect(asks).toBe(before);
+    expect(await step()).toBe("settling");
+  });
 });

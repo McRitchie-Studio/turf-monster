@@ -1397,11 +1397,11 @@ and with a relay run while every key loader raises).
 | State | Meaning | The page |
 |---|---|---|
 | `not_sent` | Refused, or the program refused it in simulation. Nothing left the server. | Final. Button back. |
-| `sent_unconfirmed` | The node took it; the chain has not confirmed. | Keeps reading. After 30 seconds says so and gives the button back. |
+| `sent_unconfirmed` | The node took it; the chain has no final verdict. An error seen only at `processed` is this state too, with the message "FAILED (NOT FINAL)" and the error named: that block can still be dropped. | Keeps reading. After 30 seconds says so and gives the button back. |
 | `send_unclear` | The node gave no clean answer, or this app did not answer the page. | Keeps reading the chain by the signature. |
 | `confirmed` | On chain, no error. | Verifies on the server, reloads. |
-| `failed` | Landed, and the program returned an error (named, with its code). | Final. Button back. |
-| `expired` | Not found after the blockhash window. It can no longer land. | Final. Button back. |
+| `failed` | Landed at `confirmed` or `finalized`, and the program returned an error (named, with its code). | Final. Button back. |
+| `expired` | Not found, more than five minutes after the build, and the chain's finalized block height is past the last valid height sealed into the ticket at the build. It can no longer land. A ticket built while the height could not be read never reaches this state. | Final. Button back. |
 | `status_unread` | The RPC provider did not answer the read. Says nothing about the transaction. | Keeps reading. |
 
 After 6 minutes with no final state the page stops reading and says so. No
@@ -1426,10 +1426,39 @@ a staged chain: `TestController#stage_operator_chain`).
 **The Phantom cash-out retry.** `prepare_send` used to refuse every row in
 `sending`, so after a failed or expired send the page's "start the cash-out
 again" answered 422 and `#cosign`'s re-arm could not be reached. It now builds
-again for a `sending` row only when `CdpRampTransaction#send_verdict` on the
-recorded signature is `:failed` or `:never_landed`; it writes nothing.
-`#cosign` still reads the chain again and is the only place a row is rewound,
-so a second transfer is never signed while the first could still land.
+again for a `sending` row only when the verdict on the recorded signature is
+`:failed` or `:never_landed`; it rewinds nothing. `#cosign` still reads the
+chain again and is the only place a row is rewound, so a second transfer is
+never signed while the first could still land.
+
+**One verdict for every broadcast row** (`OnchainSendVerdict`, since
+2026-12-31, send-verdict-needs-confirmed). The cash-out, the treasury queue
+(`PendingTransaction#reconcile_broadcast!`), the rename, the contest-create
+sweep and this panel all judge a sent transaction by the same rule:
+
+| What the chain shows | Verdict |
+|---|---|
+| No error, at `confirmed` or `finalized` | `:landed` |
+| An error, at `confirmed` or `finalized` | `:failed` |
+| Any status at `processed`, with or without an error | `:ambiguous`: that block can still be dropped |
+| No status, inside five minutes of the broadcast | `:ambiguous` |
+| No status, past five minutes, finalized block height at or below the recorded last valid height | `:ambiguous` |
+| No status, past five minutes, finalized block height **past** the recorded last valid height, and the status read again after the height is still absent | `:never_landed` |
+| No status, and the block height cannot be read, or no height is recorded | `:ambiguous` |
+
+The recorded height is a ceiling: the block height read after the wire was
+built, plus 150 (a blockhash's life), plus a 150-block margin
+(`OnchainSendVerdict.blockhash_ceiling`). It is stored in
+`cdp_ramp_transactions.last_valid_block_height`,
+`pending_transactions.last_valid_block_height`,
+`contests.onchain_last_valid_block_height` and the operator relay's sealed
+ticket. A row with none is given one by its first verdict read, which is
+sound because the wire already exists; it only starts the count later. The
+five-minute rule is kept as a floor and is never the proof. A wire anchored
+on a durable nonce is not bounded by a block height: it is dead only when its
+nonce account, read at `finalized`, no longer holds the value the wire was
+built on (`PendingTransaction#send_expiry_proof`). `:ambiguous` rewinds
+nothing, rebuilds nothing and signs nothing.
 
 **Proof of reserves reads on the server.** Measured 2026-12-30:
 `api.mainnet-beta.solana.com` answers 403 to any request that carries an

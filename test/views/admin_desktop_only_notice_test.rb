@@ -120,6 +120,24 @@ class AdminDesktopOnlyNoticeTest < ActionDispatch::IntegrationTest
       "the pause one leaves recovery live on a phone"
   end
 
+  # The unpause card said "Same 2-of-3 auth as pause". Unpause needs three
+  # vault signatures and pause two; the count is read from the plan, so the
+  # copy cannot drift from what the build enforces.
+  test "the unpause card states the three signatures unpause needs, not pause's two" do
+    vault = initialized_vault
+    vault.vault_state = vault.read_vault_state.merge(paused: true)
+
+    Solana::Vault.stub :new, vault do
+      get admin_vault_state_path
+    end
+    assert_response :success
+
+    assert_select "[data-test='unpause-signature-count']", text: Solana::Governance.required_signatures("unpause").to_s
+    assert_equal 3, Solana::Governance.required_signatures("unpause")
+    assert_no_match(/Same 2-of-3 auth as pause/, response.body)
+    assert_match(/Unpause needs\s+<span[^>]*>3<\/span>\s+vault signatures; pause needs 2\./, response.body)
+  end
+
   test "the treasury page marks every co-sign button" do
     two = 2.times.map do |i|
       PendingTransaction.create!(tx_type: "settle_contest", serialized_tx: "AA#{i}", status: "pending")

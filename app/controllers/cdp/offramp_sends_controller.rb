@@ -63,10 +63,12 @@ module Cdp
     # (status: sending)" and the re-arm in #cosign could never be reached.
     #
     # A :sending row is prepared again ONLY when the chain says the recorded
-    # send is dead (#retry_refusal). That read decides nothing: it writes no
-    # state, and #cosign reads the chain again and decides under the row lock
-    # (#rearm_verdict), exactly as before. It exists so a player is not asked
-    # to sign a second transfer the server is about to refuse.
+    # send is dead (#retry_refusal). That read decides nothing: it rewinds and
+    # counts nothing (its one possible write is a missing
+    # last_valid_block_height, which only starts the count toward "dead"), and
+    # #cosign reads the chain again and applies its own verdict under the row
+    # lock (#rearm_verdict). It exists so a player is not asked to sign a
+    # second transfer the server is about to refuse.
     def prepare
       return render_mode_error("Phantom") unless @ramp.wallet_web3?
       return render_state_error unless @ramp.cdp_created? || @ramp.sending?
