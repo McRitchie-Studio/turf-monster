@@ -1410,12 +1410,15 @@
 # files and in e2e/rpc_url_public.spec.js were rewritten in place: each now answers 403 to any
 # browser JSON-RPC request (e2e/no_browser_rpc.js, a helper and not a spec) and asserts none was
 # made. Chromium, no skip. Derived with bin/e2e-lane-derive --write.
-# 639 -> 646 (turf-admin-pause-server-broadcast): e2e/admin_vault_server_broadcast.spec.js, seven
-# specs. The operator's pause, unpause and vault init each run in a browser on a staged chain
+# 639 -> 647 (turf-admin-pause-server-broadcast): eight specs. One in
+# e2e/offramp_house_pays_fee.spec.js: a failed Phantom cash-out send keeps its send step and its
+# retry in the modal's own component, and the retry goes through. (The first push declared 646:
+# the counter was derived BEFORE that spec was written, and the declared-set job said so.)
+# Seven in e2e/admin_vault_server_broadcast.spec.js. The operator's pause, unpause and vault init each run in a browser on a staged chain
 # (TestController#stage_operator_chain) with every browser JSON-RPC request answered 403 and
 # none made; four more hold that a refused, failed, unread or signed-out send is shown as the
 # state it is. Chromium, no skip. Derived with bin/e2e-lane-derive --write.
-total_specs: 646
+total_specs: 647
 # The @devnet specs, all of them in e2e/devnet-smoke.spec.js, excluded from the PR lane by
 # `--grep-invert "@devnet"` because they need funded devnet wallets: the secrets
 # SOLANA_BOT_KEY and MACK_DEVNET_KEY (never literals; test/lib/committed_secret_key_guard_test.rb).
@@ -1861,9 +1864,9 @@ allowed_skips: 4
 # total_specs above; chromium, no skip.
 # 615 -> 618 (turf-wallet-flows-server-broadcast): the three specs beside total_specs above;
 # chromium, no skip.
-# 618 -> 625 (turf-admin-pause-server-broadcast): the seven specs beside total_specs above;
+# 618 -> 626 (turf-admin-pause-server-broadcast): the eight specs beside total_specs above;
 # chromium, no skip.
-executed: 625
+executed: 626
 # The ONE sanctioned exclusion. bin/e2e-executed-set-check refuses any executed spec whose
 # title carries this tag, and test/lib/ci_workflow_triggers_test.rb pins the CI command to
 # this EXACT value — so widening the filter to `@devnet|something` is a test failure, not a

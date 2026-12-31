@@ -37,13 +37,14 @@ module Admin
     # RPC call back in this page is blocked by the browser, in development.
     #
     # LogRocket's hosts are its published connect-src list
-    # (docs.logrocket.com, "Content Security Policy"). The recorder loads only
+    # (docs.logrocket.com/docs/troubleshooting-sessions). The recorder loads only
     # in signed-in production. A host missing here costs a session replay of
     # this page; it cannot stop the pause, which talks only to 'self'.
     LOGROCKET_CONNECT_SOURCES = %w[
       https://*.logrocket.io https://*.lr-ingest.io https://*.logrocket.com https://*.lr-in.com
-      https://*.lr-in-prod.com https://*.lr-ed.com https://*.lr-hv-art.com https://*.ingest-lr.com
-      https://*.lr-intake.com https://*.intake-lr.com https://*.logr-in.com
+      https://*.lr-in-prod.com https://*.lr-ingest.com https://*.ingest-lr.com https://*.lr-intake.com
+      https://*.intake-lr.com https://*.logr-ingest.com https://*.lrkt-in.com https://*.lgrckt-in.com
+      https://*.logr-in.com
     ].freeze
 
     included do
