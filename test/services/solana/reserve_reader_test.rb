@@ -20,7 +20,7 @@ class Solana::ReserveReaderTest < ActiveSupport::TestCase
   end
 
   def funded(*targets, pool: 150_000_000)
-    targets.flat_map { |t| [[t.contest_pda, contest_account], [t.prize_pool_pda, pool_account(pool)]] }.to_h
+    targets.flat_map { |t| [[t.contest_pda, contest_account(slug: t.slug)], [t.prize_pool_pda, pool_account(pool)]] }.to_h
   end
 
   def silence_error_log(&block)
@@ -79,7 +79,7 @@ class Solana::ReserveReaderTest < ActiveSupport::TestCase
   end
 
   test "a settled or cancelled contest is neither a reserve nor an obligation" do
-    accounts = funded(@a).merge(@b.contest_pda => contest_account(status: "Cancelled"), @b.prize_pool_pda => nil)
+    accounts = funded(@a).merge(@b.contest_pda => contest_account(slug: "bravo", status: "Cancelled"), @b.prize_pool_pda => nil)
     snapshot = reader(ReserveFixtures::Client.new(accounts)).snapshot([@a, @b])
     assert_equal :ok, snapshot.status
     assert_equal 150_000_000, snapshot.obligations_base_units
@@ -102,6 +102,121 @@ class Solana::ReserveReaderTest < ActiveSupport::TestCase
     assert_equal :missing, snapshot.row(@b.contest_pda)[:state]
     assert_equal :ok, snapshot.status
     assert_equal 150_000_000, snapshot.reserves_base_units
+  end
+
+  # --- no account found at all (turf-wallet-flows-server-broadcast) ---
+
+  test "every listed Contest account absent is unavailable, never Solvent at zero" do
+    accounts = { @a.contest_pda => nil, @a.prize_pool_pda => nil, @b.contest_pda => nil, @b.prize_pool_pda => nil }
+    logged = []
+    snapshot = ErrorLog.stub(:capture!, ->(error) { logged << error.message }) do
+      reader(ReserveFixtures::Client.new(accounts)).snapshot([@a, @b])
+    end
+
+    assert_equal :unavailable, snapshot.status
+    assert snapshot.none_found?
+    assert_equal :unknown, snapshot.solvency, "zero held against zero owed would read Solvent"
+    assert_nil snapshot.reserves_base_units
+    assert_nil snapshot.obligations_base_units
+    assert_equal :missing, snapshot.row(@a.contest_pda)[:state], "each row still says what the cluster said"
+    assert_equal 0, snapshot.unreadable_count
+    assert_equal 1, logged.length, "a read that found nothing is reported"
+    assert_match(/none of 2 listed Contest account/, logged.first)
+    assert_nil @cache.read(Solana::ReserveReader::LAST_GOOD_KEY), "and it is not a good read"
+  end
+
+  test "a missing contest beside an unreadable one is unavailable: there is no good row" do
+    accounts = { @a.contest_pda => nil, @b.contest_pda => "oops" }
+    snapshot = silence_error_log { reader(ReserveFixtures::Client.new(accounts)).snapshot([@a, @b]) }
+
+    assert_equal :unavailable, snapshot.status
+    assert_not snapshot.none_found?
+    assert_equal :unknown, snapshot.solvency
+  end
+
+  # --- the address and the pool are the same contest ---
+
+  test "a Contest account that names another contest is unreadable, never that contest's prize" do
+    # The database column points alpha's row at bravo's account: owned by the
+    # program, the right shape, a real prize. Only its own id gives it away.
+    accounts = funded(@a).merge(@a.contest_pda => contest_account(slug: "bravo", prize: 1))
+    snapshot = silence_error_log { reader(ReserveFixtures::Client.new(accounts)).snapshot([@a]) }
+
+    assert_equal :unreadable, snapshot.row(@a.contest_pda)[:state]
+    assert_equal :unavailable, snapshot.status
+    assert_nil snapshot.reserves_base_units
+    assert_nil snapshot.covered?(@a.contest_pda)
+  end
+
+  test "the id the reader compares is the one the prize-pool address is derived from" do
+    slug = "tie-check"
+    vault = Solana::Vault.new
+    id = Digest::SHA256.digest(slug)
+    program = Solana::Keypair.decode_base58(Solana::Config::PROGRAM_ID)
+
+    assert_equal Solana::Transaction.find_pda(["prize_pool".b, id], program), vault.prize_pool_pda(slug)
+    assert_equal Solana::Transaction.find_pda(["contest".b, id], program), vault.contest_pda(slug)
+    assert_equal id, contest_bytes(slug: slug).byteslice(8, 32)
+  end
+
+  # --- one reader on a cold cache ---
+
+  test "eight cold loads at once make one provider call" do
+    accounts = funded(@a)
+    slow = ReserveFixtures::Client.new(answer: lambda do |params|
+      sleep 0.3
+      { "value" => params.first.map { |address| accounts[address] } }
+    end)
+
+    snapshots = Array.new(8) do
+      Thread.new { Solana::ReserveReader.new(client: slow, cache: @cache, clock: -> { @now }).snapshot([@a]) }
+    end.map(&:value)
+
+    assert_equal 1, slow.calls.length, "seven of the eight waited for the first one's answer"
+    assert_equal [:ok] * 8, snapshots.map(&:status)
+    assert_equal [150_000_000] * 8, snapshots.map(&:reserves_base_units)
+  end
+
+  test "a reader that waits serves the answer the lock holder wrote" do
+    key = Solana::ReserveReader.cache_key([@a])
+    @cache.write("#{key}/reading", true)
+    held = Solana::ReserveSnapshot.new(status: :ok, rows: {}, read_at: @now, last_good_at: @now)
+    naps = 0
+    sleeper = lambda do |_seconds|
+      naps += 1
+      @cache.write(key, held.to_h) if naps == 3
+    end
+    client = ReserveFixtures::Client.new(funded(@a))
+
+    snapshot = Solana::ReserveReader.new(client: client, cache: @cache, clock: -> { @now }, sleeper: sleeper).snapshot([@a])
+
+    assert_equal 3, naps
+    assert_empty client.calls
+    assert_equal held.to_h, snapshot.to_h
+  end
+
+  test "a waiter whose lock holder never answers reads for itself" do
+    key = Solana::ReserveReader.cache_key([@a])
+    @cache.write("#{key}/reading", true)
+    waited = 0.0
+    client = ReserveFixtures::Client.new(funded(@a))
+
+    snapshot = Solana::ReserveReader.new(client: client, cache: @cache, clock: -> { @now },
+                                         sleeper: ->(seconds) { waited += seconds }).snapshot([@a])
+
+    assert_in_delta Solana::ReserveReader::LOCK_WAIT, waited, 0.2
+    assert_equal 1, client.calls.length, "a lost lock holder never leaves the page with nothing"
+    assert_equal :ok, snapshot.status
+  end
+
+  test "the lock is released after the read, failed or not" do
+    key = Solana::ReserveReader.cache_key([@a])
+    reader(ReserveFixtures::Client.new(funded(@a))).snapshot([@a])
+    assert_nil @cache.read("#{key}/reading")
+
+    @cache.clear
+    silence_error_log { reader(ReserveFixtures::Client.new(raises: Errno::ECONNREFUSED.new)).snapshot([@a]) }
+    assert_nil @cache.read("#{key}/reading")
   end
 
   # --- partial failure ---

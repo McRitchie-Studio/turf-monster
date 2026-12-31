@@ -7,10 +7,11 @@ module ReserveFixtures
   module_function
 
   # A Contest account: season 7, a 19 USDC fee, 12 of 30 entries.
-  def contest_bytes(prize: 150_000_000, payouts: [100_000_000, 50_000_000], status: "Open")
+  def contest_bytes(slug: "alpha", prize: 150_000_000, payouts: [100_000_000, 50_000_000], status: "Open")
     [
       Solana::ReserveReader::CONTEST_DISCRIMINATOR,
-      "\x00".b * 96,
+      Digest::SHA256.digest(slug), # contest_id: the account names its own contest
+      "\x00".b * 64,
       [7].pack("V"),
       [prize].pack("Q<"),
       ([19_000_000] + [0] * 15).pack("Q<*"),

@@ -428,7 +428,7 @@ class TestController < ApplicationController
       ReserveFixtures::Client.new(raises: Errno::ECONNREFUSED.new)
     else
       ReserveFixtures::Client.new(targets.flat_map do |t|
-        [[t.contest_pda, ReserveFixtures.contest_account], [t.prize_pool_pda, ReserveFixtures.pool_account(150_000_000)]]
+        [[t.contest_pda, ReserveFixtures.contest_account(slug: t.slug)], [t.prize_pool_pda, ReserveFixtures.pool_account(150_000_000)]]
       end.to_h)
     end
 
