@@ -33,8 +33,12 @@ class Admin::OperatorRelayEndpointsTest < ActionDispatch::IntegrationTest
   def vault
     paused = @paused
     initialized = !@uninitialized
+    hang = @state_read_hangs
     Solana::Vault.new(client: @client).tap do |vault|
-      vault.define_singleton_method(:read_vault_state) { |**| initialized ? { paused: paused } : nil }
+      vault.define_singleton_method(:read_vault_state) do |**|
+        sleep 5 if hang
+        initialized ? { paused: paused } : nil
+      end
     end
   end
 
@@ -413,6 +417,165 @@ class Admin::OperatorRelayEndpointsTest < ActionDispatch::IntegrationTest
           assert_response :too_many_requests
           assert_equal "status_unread", response.parsed_body["state"]
         end
+      end
+    end
+  end
+
+  # ── a provider that never answers ────────────────────────────────────────
+  #
+  # THE DEFECT. Nothing bounded the brake's RPC calls on the wall clock, so a
+  # provider that took a request and never answered held the pause for
+  # minutes. The stub here hangs for five seconds at the step named; the
+  # budgets are cut to fractions of a second, and each test reads the clock.
+
+  def timed
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    yield
+    Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+  end
+
+  def with_short_relay_budget
+    service = Solana::OperatorRelay.new(client: @client, pre_send_budget: 0.3, send_budget: 0.4, status_budget: 0.3)
+    Solana::OperatorRelay.stub(:new, service) { yield }
+  end
+
+  test "pause: a provider that hangs at every step of the relay answers SEND UNCLEAR inside the budget" do
+    log_in_as(@admin)
+    on_stub_chain do
+      built = build_pause
+      signed = sign(built["serialized_tx"], @cosigner)
+      @client.status = @client.simulation = @client.send_answer = RelayStubClient::HANG
+
+      took = with_short_relay_budget { timed { relay(built["relay_ticket"], signed) } }
+
+      assert_response :success, response.body
+      assert_equal "send_unclear", response.parsed_body["state"]
+      assert_match(/did not answer the send/, response.parsed_body["message"])
+      assert_match(/were skipped/, response.parsed_body["message"])
+      assert_equal Solana::SignedRelay.built_signature(built["serialized_tx"]), response.parsed_body["tx_signature"]
+      assert_equal [signed], @client.sent
+      assert_operator took, :<, 0.7 + 1.5, "the relay endpoint took #{took.round(2)}s"
+
+      took = with_short_relay_budget { timed { relay_status(built["relay_ticket"]) } }
+      assert_equal "status_unread", response.parsed_body["state"]
+      assert_operator took, :<, 0.3 + 1.5, "the status endpoint took #{took.round(2)}s"
+    end
+  end
+
+  test "pause: a provider that hangs on the build answers in seconds that nothing was built or sent" do
+    log_in_as(@admin)
+    @state_read_hangs = true
+
+    on_stub_chain do
+      stub_const(Admin::OperatorRelayActions, :BUILD_BUDGET, 0.3) do
+        took = timed do
+          post admin_pause_vault_state_path, params: { cosigner_pubkey: @cosigner.to_base58, reason: "settle bug" }, as: :json
+        end
+
+        assert_response :unprocessable_entity
+        assert_match(/did not answer in 0.3 seconds, so nothing was built and nothing was sent/, response.parsed_body["error"])
+        assert_operator took, :<, 0.3 + 1.5, "the build took #{took.round(2)}s"
+      end
+    end
+  end
+
+  test "pause: a block height that hangs after the build costs two seconds at most, and the ticket still relays" do
+    log_in_as(@admin)
+    on_stub_chain do
+      @client.block_height = RelayStubClient::HANG
+      built = nil
+      stub_const(Admin::OperatorRelayActions, :CEILING_BUDGET, 0.3) do
+        took = timed { built = build_pause }
+        assert_operator took, :<, 0.3 + 1.5, "the build took #{took.round(2)}s"
+      end
+
+      assert_equal "sent_unconfirmed", relay(built["relay_ticket"], sign(built["serialized_tx"], @cosigner))["state"]
+    end
+  end
+
+  # ── the cache store is down ──────────────────────────────────────────────
+  #
+  # THE DEFECT. The brake's pages read the cache for the navbar and delete a
+  # cache key in the confirm step, and each of those raised when the store
+  # raised: the page answered 500 and a confirmed pause answered 422.
+  # Production's Redis store swallows its own errors, so this was latent; the
+  # brake must not depend on that.
+
+  def page_state
+    { pda: "vault-pda", threshold: 2, signers: Solana::Config::MULTISIG_SIGNERS, paused: false,
+      usdc_mint: Solana::Config::USDC_MINT, usdt_mint: Solana::Config::USDT_MINT,
+      vault_usdc: "11111111111111111111111111111111", vault_usdt: "11111111111111111111111111111111",
+      treasury_authority: "11111111111111111111111111111111", accepted_currencies: [] }
+  end
+
+  test "the two operator pages render with the cache store down" do
+    log_in_as @admin
+    @admin.update_columns(web3_solana_address: @cosigner.to_base58)
+    state = page_state
+    fake = FakeVault.new
+    fake.define_singleton_method(:read_vault_state) { |**| state }
+    dead = DeadCacheStore.new
+
+    Solana::Vault.stub :new, fake do
+      Rails.stub :cache, dead do
+        get admin_vault_state_path
+        assert_response :success, "/admin/vault_state with the cache down"
+        assert_select "#vault-pause-btn"
+
+        get admin_vault_init_path
+        assert_response :success, "/admin/vault_init with the cache down"
+      end
+    end
+    assert_operator dead.calls, :>, 0, "CONTROL: the pages asked the dead store for something"
+  end
+
+  test "pause: build, relay, status and confirm all work with the cache store down" do
+    log_in_as(@admin)
+    dead = DeadCacheStore.new
+
+    on_stub_chain do
+      Rails.stub :cache, dead do
+        built = build_pause
+        sent = relay(built["relay_ticket"], sign(built["serialized_tx"], @cosigner))
+        assert_equal "sent_unconfirmed", sent["state"]
+
+        @client.status = RelayStubClient::CONFIRMED
+        assert_equal "confirmed", relay_status(built["relay_ticket"])["state"]
+
+        Solana::TxVerifier.stub :verify!, true do
+          post admin_confirm_vault_state_path, as: :json, params: {
+            cosigner_pubkey: @cosigner.to_base58, tx_signature: sent["tx_signature"], instruction: "pause",
+            relay_ticket: built["relay_ticket"]
+          }
+        end
+        assert_response :success, response.body
+        assert_equal "ok", response.parsed_body["status"]
+      end
+    end
+    assert_operator dead.calls, :>, 0, "CONTROL: the walk asked the dead store for something"
+  end
+
+  test "vault init: confirm answers ok with the cache store down" do
+    log_in_as(@admin)
+    @uninitialized = true
+    signers = [@cosigner, @extra, Solana::Keypair.generate].map(&:to_base58)
+
+    on_stub_chain do
+      Rails.stub :cache, DeadCacheStore.new do
+        post admin_build_vault_init_path, as: :json, params: {
+          creator_pubkey: @cosigner.to_base58, signer_1: signers[0], signer_2: signers[1], signer_3: signers[2],
+          threshold: 2, treasury_authority: Solana::Keypair.generate.to_base58
+        }
+        assert_response :success, response.body
+        built = response.parsed_body
+        sent = relay(built["relay_ticket"], sign(built["serialized_tx"], @cosigner), path: admin_relay_vault_init_path)
+
+        Solana::TxVerifier.stub :verify!, true do
+          post admin_confirm_vault_init_path, as: :json, params: {
+            creator_pubkey: @cosigner.to_base58, tx_signature: sent["tx_signature"], relay_ticket: built["relay_ticket"]
+          }
+        end
+        assert_response :success, response.body
       end
     end
   end

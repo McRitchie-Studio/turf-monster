@@ -329,6 +329,202 @@ class Solana::OperatorRelayTest < ActiveSupport::TestCase
     assert_equal :sent_unconfirmed, relay(sign(@built, @cosigner)).state
   end
 
+  # ── the brake's time budget ──────────────────────────────────────────────
+  #
+  # THE DEFECT. Each of the relay's RPC calls had a 30-second read timeout and
+  # up to three attempts, and nothing bounded the whole. A provider that took
+  # the request and never answered held the emergency pause for minutes.
+  #
+  # The provider here hangs for RelayStubClient::HANG (5 seconds) at the step
+  # named. Each test measures the wall clock: without the budget the relay
+  # takes five seconds or more, with it a fraction of one.
+
+  PRE_SEND = 0.3
+  SEND = 0.4
+  STATUS = 0.3
+  # What a loaded CI box may add to a bound.
+  SLACK = 1.0
+
+  def budgeted
+    Solana::OperatorRelay.new(client: @client, pre_send_budget: PRE_SEND, send_budget: SEND, status_budget: STATUS)
+  end
+
+  def timed
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    result = yield
+    [result, Process.clock_gettime(Process::CLOCK_MONOTONIC) - started]
+  end
+
+  def budgeted_relay(signed)
+    timed { budgeted.relay!(token: @ticket, signed_wire: signed, admin_id: ADMIN_ID) }
+  end
+
+  test "the budget is twelve seconds in all, under half the router's thirty" do
+    assert_equal 4, Solana::OperatorRelay::PRE_SEND_BUDGET
+    assert_equal 8, Solana::OperatorRelay::SEND_BUDGET
+    assert_equal 12, Solana::OperatorRelay::TOTAL_BUDGET
+    assert_operator Solana::OperatorRelay::TOTAL_BUDGET, :<, 15
+    assert_equal 4, Solana::OperatorRelay::STATUS_BUDGET
+  end
+
+  test "a status read that hangs is skipped at the pre-send budget, and the pause is sent" do
+    @client.status = RelayStubClient::HANG
+    signed = sign(@built, @cosigner)
+    outcome, took = budgeted_relay(signed)
+
+    assert_equal :sent_unconfirmed, outcome.state
+    assert_equal [signed], @client.sent
+    assert_equal 0, @client.count(:simulate_transaction), "the status read spent the shared budget, so no simulation ran"
+    assert_match(/status read and the simulation were skipped/, outcome.message)
+    assert_operator took, :>=, PRE_SEND
+    assert_operator took, :<, PRE_SEND + SLACK, "the relay took #{took.round(2)}s"
+  end
+
+  test "a simulation that hangs is skipped at the pre-send budget, and the pause is sent" do
+    @client.simulation = RelayStubClient::HANG
+    signed = sign(@built, @cosigner)
+    outcome, took = budgeted_relay(signed)
+
+    assert_equal :sent_unconfirmed, outcome.state
+    assert_equal [signed], @client.sent
+    assert_match(/simulation was skipped/, outcome.message)
+    assert_no_match(/status read/, outcome.message)
+    assert_operator took, :<, PRE_SEND + SLACK, "the relay took #{took.round(2)}s"
+  end
+
+  test "a send that hangs is cut off at the send budget and is SEND UNCLEAR, never NOT SENT" do
+    @client.send_answer = RelayStubClient::HANG
+    signed = sign(@built, @cosigner)
+    outcome, took = budgeted_relay(signed)
+
+    assert_equal :send_unclear, outcome.state
+    assert_equal Solana::OperatorRelay::MESSAGES[:send_no_answer], outcome.message
+    assert_equal Solana::SignedRelay.built_signature(@built), outcome.signature
+    assert_equal [signed], @client.sent, "the wire was handed to the node once"
+    assert_operator took, :>=, SEND
+    assert_operator took, :<, SEND + SLACK, "the relay took #{took.round(2)}s"
+  end
+
+  test "a provider that hangs at every step holds the relay for the total budget and no longer" do
+    @client.status = RelayStubClient::HANG
+    @client.simulation = RelayStubClient::HANG
+    @client.send_answer = RelayStubClient::HANG
+    signed = sign(@built, @cosigner)
+    outcome, took = budgeted_relay(signed)
+
+    assert_equal :send_unclear, outcome.state
+    assert_match(/did not answer the send/, outcome.message)
+    assert_match(/status read and the simulation were skipped/, outcome.message)
+    assert_equal [signed], @client.sent
+    assert_operator took, :>=, PRE_SEND + SEND
+    assert_operator took, :<, PRE_SEND + SEND + SLACK, "the relay took #{took.round(2)}s"
+  end
+
+  test "a program refusal still answers NOT SENT when it comes inside the budget" do
+    @client.simulation = { "err" => { "InstructionError" => [2, { "Custom" => 6046 }] }, "logs" => [] }
+    outcome, = budgeted_relay(sign(@built, @cosigner))
+
+    assert_equal :not_sent, outcome.state
+    assert_empty @client.sent
+  end
+
+  test "a status poll that hangs answers STATUS UNREAD at the status budget" do
+    @client.status = RelayStubClient::HANG
+    outcome, took = timed { budgeted.status(token: @ticket, admin_id: ADMIN_ID) }
+
+    assert_equal :status_unread, outcome.state
+    assert_equal Solana::SignedRelay.built_signature(@built), outcome.signature
+    assert_operator took, :<, STATUS + SLACK, "the status read took #{took.round(2)}s"
+  end
+
+  # The same, through the real Solana::Client and its own retries: the answer
+  # comes from a connection that hangs, so the cut has to pass the gem's
+  # rescue of a read timeout, its wait between attempts, and the audit hook.
+  class HungHttp
+    attr_accessor :use_ssl, :verify_mode, :min_version, :open_timeout, :read_timeout
+    attr_reader :bodies
+
+    def initialize(hang:)
+      @hang = hang
+      @bodies = []
+    end
+
+    def request(request)
+      body = JSON.parse(request.body)
+      @bodies << body
+      if @hang.include?(body["method"])
+        sleep 5
+        raise Net::ReadTimeout
+      end
+      # A rate limit: the gem waits and posts the call again.
+      Struct.new(:code, :body) { def [](_header) = nil }.new("429", "Too many requests")
+    end
+
+    def sends
+      bodies.select { |body| body["method"] == "sendTransaction" }.map { |body| body["params"].first }
+    end
+  end
+
+  def through_real_client(http, pre_send_budget: PRE_SEND, send_budget: SEND)
+    real = Solana::Client.new(rpc_url: "https://rpc.example.test")
+    service = Solana::OperatorRelay.new(client: real, pre_send_budget: pre_send_budget, send_budget: send_budget)
+    Net::HTTP.stub(:new, http) { yield service }
+  end
+
+  test "the real client, hung on every call, is cut off at the total budget and records the cut" do
+    http = HungHttp.new(hang: %w[getSignatureStatuses simulateTransaction sendTransaction])
+    signed = sign(@built, @cosigner)
+    rows = OutboundRequest.where(service: "solana_rpc", method: "sendTransaction")
+    before = rows.count
+
+    (outcome, took) = through_real_client(http) do |service|
+      timed { service.relay!(token: @ticket, signed_wire: signed, admin_id: ADMIN_ID) }
+    end
+
+    assert_equal :send_unclear, outcome.state
+    assert_equal [signed], http.sends
+    assert_operator took, :<, PRE_SEND + SEND + SLACK, "the relay took #{took.round(2)}s"
+    assert_equal before + 1, rows.count, "the send that was cut off wrote its audit row"
+    row = rows.order(:id).last
+    assert_equal "Solana::ClientLogger::CutOff", row.error_class
+    assert_nil row.status_code, "a send that was cut off is not recorded as a 200"
+  end
+
+  # NO RETRY PRODUCES A SECOND, DIFFERENT WIRE. The gem posts a call again
+  # after a rate limit. Every post of the send carries the bytes the wallet
+  # returned: the relay holds no key and builds nothing.
+  test "every retry of the send posts the wire the wallet signed, byte for byte" do
+    http = HungHttp.new(hang: [])
+    signed = sign(@built, @cosigner)
+
+    outcome = through_real_client(http, pre_send_budget: 0.2, send_budget: 3) do |service|
+      service.relay!(token: @ticket, signed_wire: signed, admin_id: ADMIN_ID)
+    end
+
+    assert_equal :send_unclear, outcome.state
+    assert_operator http.sends.size, :>=, 2, "CONTROL: the gem retried the send"
+    assert_equal [signed], http.sends.uniq
+  end
+
+  # The measured worst case under the production budget. Twelve seconds of
+  # sleeping, so it runs only when asked:
+  #   BRAKE_WORST_CASE=1 bin/rails test test/services/solana/operator_relay_test.rb -n /worst/
+  test "worst case under the production budget: every step hangs" do
+    skip "set BRAKE_WORST_CASE=1 to measure the production budget" unless ENV["BRAKE_WORST_CASE"]
+
+    hang = RelayStubClient::Hang.new(60)
+    @client.status = hang
+    @client.simulation = hang
+    @client.send_answer = hang
+    signed = sign(@built, @cosigner)
+    outcome, took = timed { @service.relay!(token: @ticket, signed_wire: signed, admin_id: ADMIN_ID) }
+
+    puts format("\n[brake] worst case, every step hung: %.3fs (budget %ds)", took, Solana::OperatorRelay::TOTAL_BUDGET)
+    assert_equal :send_unclear, outcome.state
+    assert_equal [signed], @client.sent
+    assert_operator took, :<, Solana::OperatorRelay::TOTAL_BUDGET + SLACK
+  end
+
   # ── the status the page polls ────────────────────────────────────────────
 
   def status

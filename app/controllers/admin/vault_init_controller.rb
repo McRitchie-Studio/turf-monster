@@ -111,6 +111,7 @@ module Admin
           **(pin ? { instruction_data: pin[:instruction_data] } : {})
         )
 
+        # Inside CacheFailsafe, as Admin::VaultStateController#confirm.
         Rails.cache.delete(self.class.uninitialized_cache_key)
 
         render json: { status: "ok", tx_signature: tx_signature, vault_pda: vault_pda_b58 }

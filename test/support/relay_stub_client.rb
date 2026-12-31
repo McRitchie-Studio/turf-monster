@@ -90,12 +90,21 @@ class RelayStubClient
   CONFIRMED = { "err" => nil, "confirmationStatus" => "confirmed" }.freeze
   FAILED = { "err" => { "InstructionError" => [2, { "Custom" => 6001 }] }, "confirmationStatus" => "confirmed" }.freeze
 
+  # An answer that never comes: the call sleeps for `seconds`, as a call does
+  # against a provider that accepts the request and does not answer, and then
+  # fails as a read timeout does. A caller with a wall-clock bound is cut off
+  # long before.
+  Hang = Struct.new(:seconds)
+  HANG = Hang.new(5).freeze
+
   private
 
   def answer(value)
     raise value if value.is_a?(Exception)
+    return value unless value.is_a?(Hang)
 
-    value
+    sleep value.seconds
+    raise Solana::Client::RpcError, "Network error: Net::ReadTimeout"
   end
 end
 

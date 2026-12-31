@@ -40,18 +40,23 @@ module Admin
     # ticket the page hands back to #relay with the signed wire.
     def pause
       rescue_and_log do
-        vault = Solana::Vault.new
-        state = vault.read_vault_state
-        raise "Vault not initialized" unless state
-        raise "Vault is already paused" if state[:paused]
-
         cosigner = params[:cosigner_pubkey].to_s.strip
         reason   = params[:reason].to_s.strip
-        validate_cosigner!(cosigner)
-        raise "Reason is required (logged on-chain for triage)" if reason.blank?
-        raise "Reason must be ≤ 64 bytes" if reason.bytesize > 64
 
-        result = vault.build_pause_vault(cosigner_pubkey: cosigner, reason: reason)
+        # The state read and the blockhash read, under one wall-clock bound
+        # (OperatorRelayActions#within_operator_build_budget).
+        result = within_operator_build_budget do
+          vault = Solana::Vault.new
+          state = vault.read_vault_state
+          raise "Vault not initialized" unless state
+          raise "Vault is already paused" if state[:paused]
+
+          validate_cosigner!(cosigner)
+          raise "Reason is required (logged on-chain for triage)" if reason.blank?
+          raise "Reason must be ≤ 64 bytes" if reason.bytesize > 64
+
+          vault.build_pause_vault(cosigner_pubkey: cosigner, reason: reason)
+        end
         ticket = operator_relay_ticket("pause", result[:serialized_tx], { cosigner: cosigner, reason: reason })
         render json: result.merge(cosigner_pubkey: cosigner, instruction: "pause", relay_ticket: ticket)
       end
@@ -62,12 +67,14 @@ module Admin
     # Build a partially-signed `unpause` TX.
     def unpause
       rescue_and_log do
-        vault = Solana::Vault.new
-        state = vault.read_vault_state
-        raise "Vault not initialized" unless state
-        raise "Vault is already unpaused" unless state[:paused]
-
         cosigner = params[:cosigner_pubkey].to_s.strip
+        vault = Solana::Vault.new
+        within_operator_build_budget do
+          state = vault.read_vault_state
+          raise "Vault not initialized" unless state
+          raise "Vault is already unpaused" unless state[:paused]
+        end
+
         validate_cosigner!(cosigner)
 
         # UNPAUSE IS FLOORED AT THREE and is the one path here that rose.
@@ -79,7 +86,11 @@ module Admin
         plan   = Solana::CosignPlan.new(tx_type: "unpause")
         extras = plan.validate_extras!(params[:extra_cosigners], primary: cosigner)
 
-        result = vault.build_unpause_vault(cosigner_pubkey: cosigner, extra_cosigners: extras)
+        # The signer plan above reads the cache, so it runs outside the bound
+        # (Solana::WallClock is for RPC calls only); the build is under its own.
+        result = within_operator_build_budget do
+          vault.build_unpause_vault(cosigner_pubkey: cosigner, extra_cosigners: extras)
+        end
         ticket = operator_relay_ticket("unpause", result[:serialized_tx], { cosigner: cosigner, extras: extras })
         render json: result.merge(cosigner_pubkey: cosigner, instruction: "unpause",
                                   required_signatures: plan.required_signatures,
@@ -147,6 +158,9 @@ module Admin
         end
 
         # Bust the navbar badge cache so the 🚨 indicator flips immediately.
+        # The transaction is confirmed and verified by now, and a cache store
+        # that is down does not turn that into a 422: every action here runs
+        # inside CacheFailsafe (OperatorRelayActions).
         Rails.cache.delete(self.class.paused_cache_key)
 
         render json: { status: "ok", tx_signature: tx_sig, vault_pda: vault_pda_b58 }
