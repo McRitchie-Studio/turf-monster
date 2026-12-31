@@ -1,0 +1,326 @@
+module Solana
+  # Puts an operator's vault action on the chain: `pause`, `unpause` and the
+  # one-time `initialize`, from /admin/vault_state and /admin/vault_init.
+  #
+  # WHY THE SERVER. Those two pages built a web3.js Connection and sent the
+  # signed wire from the operator's browser. On mainnet the only endpoint a
+  # browser can be given answers 403 to any request with an `Origin` header,
+  # so the emergency pause was signed and never sent. The browser now hands
+  # the signed wire here, and it leaves through `Solana::Config.client`.
+  #
+  # THIS CLASS HOLDS NO KEY AND SIGNS NOTHING. Who signs is unchanged: the
+  # builders in Solana::Vault sign the server's own slot when they build, as
+  # they always did, and every other signature comes from the operator's
+  # wallet. A wire with an empty or wrong slot is refused, never completed.
+  #
+  # THE TICKET. The build answers with a ticket: the wire this server built
+  # and the facts it was built from, sealed with the app's secret
+  # (ActiveSupport::MessageVerifier). The relay judges the returned wire
+  # against the ticket, so a request cannot choose what it is judged against.
+  # A ticket is a sealed copy of bytes the page already holds; it grants
+  # nothing a wallet has not signed.
+  #
+  # No database row and no cache entry: the brake must not wait on either.
+  # A wire sent twice is one transaction (the chain keys on its signature),
+  # and #relay! asks the chain first, so a replay sends nothing.
+  #
+  #   #relay!  verify, ask the chain, simulate, send. Returns an Outcome.
+  #   #status  what the chain says became of a ticket's transaction.
+  class OperatorRelay
+    ACTIONS = %w[pause unpause initialize].freeze
+
+    VERIFIER = "operator_vault_relay".freeze
+    # A ticket can be SENT for this long after its build. The blockhash it
+    # anchors on dies sooner; this is the outer bound, not the window.
+    RELAY_WINDOW = 5.minutes
+    # A ticket can be ASKED ABOUT for this long, so the page can keep reading
+    # the fate of a wire it has sent.
+    STATUS_WINDOW = 30.minutes
+    LAPSE = OnchainSendVerdict::BLOCKHASH_LAPSE
+
+    # What the operator is told. Every state is a statement of fact:
+    #
+    #   not_sent          nothing left this server
+    #   sent_unconfirmed  the node took the wire; the chain has no verdict yet
+    #   send_unclear      the send got no clean answer; the wire MAY be on its
+    #                     way (Solana::SignedRelay::Broadcast)
+    #   confirmed         landed without an error
+    #   failed            landed WITH an error; `err` is the chain's own
+    #   expired           never landed, and its blockhash no longer can
+    #   status_unread     the status read failed; this says nothing about the
+    #                     transaction
+    STATES = %w[not_sent sent_unconfirmed send_unclear confirmed failed expired status_unread].freeze
+
+    Outcome = Struct.new(:state, :signature, :message, :err, :detail, keyword_init: true) do
+      def as_json(*)
+        { state: state.to_s, tx_signature: signature, message: message, chain_error: err, detail: detail }.compact
+      end
+    end
+
+    # The request is not a transaction this server built for this operator.
+    # #reason is for SERVER LOGS; #message is safe to show.
+    class Refused < StandardError
+      attr_reader :reason
+
+      def initialize(reason, message)
+        @reason = reason.to_s
+        super(message)
+      end
+    end
+
+    MESSAGES = {
+      mismatch: "That transaction is not the one this server built, so it was NOT SENT. Build it again.",
+      stale: "That build is too old to send, so it was NOT SENT. Build it again and sign promptly.",
+      ticket: "That build could not be read, so nothing was sent. Build it again.",
+      not_sent_program: "NOT SENT. The program refused this transaction in simulation.",
+      sent_unconfirmed: "SENT, UNCONFIRMED. The node accepted the transaction; the chain has not confirmed it yet.",
+      send_unclear: "SEND UNCLEAR. The node did not give a clean answer, so the transaction may or may not be on its way. " \
+                    "The status below is read from the chain.",
+      send_expired: "SEND UNCLEAR. The node says the blockhash is too old, so the transaction was most likely not sent. " \
+                    "The status below is read from the chain.",
+      confirmed: "CONFIRMED on chain.",
+      failed: "FAILED on chain. The transaction landed and the program returned an error.",
+      expired: "NEVER LANDED. The blockhash has lapsed, so this transaction can no longer land.",
+      pending: "UNCONFIRMED. The chain has not confirmed this transaction yet.",
+      status_unread: "STATUS UNREAD. The RPC provider did not answer, so this says nothing about the transaction."
+    }.freeze
+
+    # Seal a ticket for a wire a builder has just returned.
+    #
+    # `facts` are what the wire was built FROM, and #relay! derives the
+    # expected instruction from them, not from the wire:
+    #
+    #   pause       fee_payer, cosigner, reason
+    #   unpause     fee_payer, cosigner, extras
+    #   initialize  fee_payer, creator, signers, threshold, treasury_authority
+    #
+    # `fee_payer` is the address of the key that signed the build. It is
+    # recorded here, where the builder has just used that key, so that the
+    # relay never has to load one to learn its address.
+    def self.issue(action:, wire:, admin_id:, facts:, now: Time.current)
+      raise ArgumentError, "unknown operator action #{action.inspect}" unless ACTIONS.include?(action.to_s)
+      signature = SignedRelay.built_signature(wire)
+      raise ArgumentError, "the built wire does not carry its fee payer's signature" if signature.blank?
+
+      verifier.generate(
+        { "action" => action.to_s, "wire" => wire, "admin_id" => admin_id, "facts" => facts.deep_stringify_keys,
+          "built_at" => now.to_f },
+        expires_in: STATUS_WINDOW
+      )
+    end
+
+    def self.verifier
+      Rails.application.message_verifier(VERIFIER)
+    end
+
+    def initialize(client: nil, relay: nil, vault: nil)
+      @client = client
+      @relay = relay
+      @vault = vault
+    end
+
+    # The operator's wallet returned signed bytes. Returns an Outcome; raises
+    # Refused when the request is not a wire this server built for this
+    # operator and this endpoint (`actions`).
+    #
+    # In order:
+    #
+    #   1. The ticket opens, is this operator's, names an action this endpoint
+    #      serves, and is young enough to send.
+    #   2. Solana::SignedRelay#verify!: the wire is the built wire (fee payer,
+    #      exact signer set, instructions, pinned blockhash), it holds exactly
+    #      one instruction of the app's program with the expected data and the
+    #      expected leading accounts, every signature slot verifies, and its
+    #      signature is the one the build produced.
+    #   3. The chain is asked about that signature. If it already has a
+    #      verdict, that verdict is the answer and nothing is sent (a replay).
+    #   4. Simulate. A program refusal means NOT SENT, with the program's
+    #      error. A simulation that could not RUN does not stop the send: the
+    #      node's own preflight still judges the wire, and a brake that waits
+    #      on a second healthy RPC call is a weaker brake.
+    #   5. Send, with the node's preflight on.
+    def relay!(token:, signed_wire:, admin_id:, actions: ACTIONS)
+      ticket = open_ticket(token, admin_id: admin_id, actions: actions)
+      if Time.current.to_f > ticket.fetch("built_at") + RELAY_WINDOW
+        raise Refused.new(:ticket_stale, MESSAGES[:stale])
+      end
+
+      message =
+        begin
+          relay.verify!(signed_wire, built_wire: ticket.fetch("wire"), signers: expected_signers(ticket),
+                                     instruction: instruction_pin(ticket), encoding: :base64)
+        rescue SignedRelay::Refused => e
+          raise Refused.new(e.reason, MESSAGES[:mismatch])
+        end
+      signature = message.signature
+
+      read, chain = relay.read_status(signature)
+      return chain_outcome(chain, signature, ticket) if read && chain
+
+      begin
+        relay.simulate!(message.to_base64)
+      rescue SignedRelay::SimulationRefused => e
+        return Outcome.new(state: :not_sent, signature: signature, message: MESSAGES[:not_sent_program],
+                           err: e.err, detail: ErrorDetail.for(e.err))
+      rescue SignedRelay::SimulationUnavailable => e
+        Rails.logger.warn("[operator-relay] #{ticket['action']} #{signature} simulation unavailable, sending under the " \
+                          "node's preflight: #{e.message.to_s[0, 200]}")
+      end
+
+      sent = relay.broadcast(message.to_base64, signature: signature)
+      case sent.state
+      when :sent, :already_processed
+        Outcome.new(state: :sent_unconfirmed, signature: signature, message: MESSAGES[:sent_unconfirmed])
+      when :expired
+        Outcome.new(state: :send_unclear, signature: signature, message: MESSAGES[:send_expired])
+      else
+        Outcome.new(state: :send_unclear, signature: signature, message: MESSAGES[:send_unclear])
+      end
+    end
+
+    # What the chain says became of a ticket's transaction. Reads only.
+    def status(token:, admin_id:, actions: ACTIONS)
+      ticket = open_ticket(token, admin_id: admin_id, actions: actions)
+      signature = SignedRelay.built_signature(ticket.fetch("wire"))
+
+      read, chain = relay.read_status(signature)
+      return Outcome.new(state: :status_unread, signature: signature, message: MESSAGES[:status_unread]) unless read
+
+      chain_outcome(chain, signature, ticket)
+    end
+
+    # The facts of an opened ticket, for a caller that must act on them (the
+    # confirm step reads who was meant to sign). Raises Refused.
+    def facts(token:, admin_id:, actions: ACTIONS)
+      ticket = open_ticket(token, admin_id: admin_id, actions: actions)
+      ticket.fetch("facts").merge("action" => ticket.fetch("action"))
+    end
+
+    # The instruction data each action must carry, from the ticket's facts.
+    # Written out here, apart from the builders in Solana::Vault, on purpose:
+    # the relay states what it expects without asking the code it is judging.
+    # test/services/solana/operator_relay_test.rb holds the two equal.
+    def self.instruction_data(action, facts)
+      case action.to_s
+      when "pause"
+        reason = facts.fetch("reason").to_s.b.bytes.first(64)
+        Transaction.anchor_discriminator("pause") + (reason + [0] * (64 - reason.length)).pack("C*")
+      when "unpause"
+        Transaction.anchor_discriminator("unpause")
+      when "initialize"
+        Transaction.anchor_discriminator("initialize") +
+          facts.fetch("signers").map { |key| Borsh.encode_pubkey(Keypair.decode_base58(key)) }.join +
+          Borsh.encode_u8(Integer(facts.fetch("threshold"))) +
+          Borsh.encode_pubkey(Keypair.decode_base58(facts.fetch("treasury_authority")))
+      else
+        raise ArgumentError, "unknown operator action #{action.inspect}"
+      end
+    end
+
+    # The chain's error, with the program's own name for it where the pinned
+    # IDL (Solana::Config::IDL_PATH) has one. Never raises.
+    module ErrorDetail
+
+      def self.for(err)
+        return nil if err.nil?
+
+        code = custom_code(err)
+        return err.to_json if code.nil?
+
+        named = names[code]
+        named ? "#{named[:name]}: #{named[:msg]} (program error #{code})" : "program error #{code}"
+      rescue StandardError
+        err.to_s
+      end
+
+      def self.custom_code(err)
+        return nil unless err.is_a?(Hash)
+
+        inner = Array(err["InstructionError"]).last
+        inner.is_a?(Hash) ? inner["Custom"] : nil
+      end
+
+      def self.names
+        @names ||= Array(JSON.parse(File.read(Config::IDL_PATH))["errors"]).to_h do |row|
+          [row["code"], { name: row["name"], msg: row["msg"] }]
+        end
+      end
+    end
+
+    private
+
+    def client
+      @client ||= Config.client
+    end
+
+    def relay
+      @relay ||= SignedRelay.new(client: client)
+    end
+
+    def vault
+      @vault ||= Vault.new(client: client)
+    end
+
+    def open_ticket(token, admin_id:, actions:)
+      ticket =
+        begin
+          self.class.verifier.verify(token.to_s)
+        rescue ActiveSupport::MessageVerifier::InvalidSignature
+          raise Refused.new(:ticket_invalid, MESSAGES[:ticket])
+        end
+      unless ticket.is_a?(Hash) && ticket["wire"].present? && ticket["facts"].is_a?(Hash) && ticket["built_at"].is_a?(Numeric)
+        raise Refused.new(:ticket_invalid, MESSAGES[:ticket])
+      end
+      raise Refused.new(:ticket_not_this_operator, MESSAGES[:ticket]) unless admin_id.present? && ticket["admin_id"] == admin_id
+      unless ACTIONS.include?(ticket["action"]) && Array(actions).map(&:to_s).include?(ticket["action"])
+        raise Refused.new(:ticket_wrong_action, MESSAGES[:ticket])
+      end
+
+      ticket
+    end
+
+    # The wallets that must sign beside the fee payer.
+    def expected_signers(ticket)
+      facts = ticket.fetch("facts")
+      case ticket.fetch("action")
+      when "initialize" then [facts.fetch("creator")]
+      when "unpause" then [facts.fetch("cosigner"), *Array(facts["extras"])]
+      else [facts.fetch("cosigner")]
+      end
+    end
+
+    # What the one instruction must be: the app's program, the exact call,
+    # and the accounts that name who is acting and on what. For pause and
+    # unpause those are the server's vault signer (the fee payer that signed
+    # the build), the operator's cosigner, and the VaultState account; for
+    # initialize, the creator and the VaultState account.
+    def instruction_pin(ticket)
+      facts = ticket.fetch("facts")
+      vault_state = vault.vault_state_pda.first
+      leading =
+        if ticket.fetch("action") == "initialize"
+          [facts.fetch("creator"), vault_state]
+        else
+          [facts.fetch("fee_payer"), facts.fetch("cosigner"), vault_state]
+        end
+      { program_id: Config::PROGRAM_ID, data: self.class.instruction_data(ticket.fetch("action"), facts),
+        leading_accounts: leading }
+    rescue KeyError, ArgumentError, TypeError => e
+      raise Refused.new(:ticket_facts, "#{MESSAGES[:ticket]} (#{e.class})")
+    end
+
+    def chain_outcome(chain, signature, ticket)
+      if chain && chain["err"].nil? && %w[confirmed finalized].include?(chain["confirmationStatus"])
+        Outcome.new(state: :confirmed, signature: signature, message: MESSAGES[:confirmed])
+      elsif chain && chain["err"]
+        Rails.logger.warn("[operator-relay] #{ticket['action']} #{signature} failed on chain err=#{chain['err'].inspect.to_s[0, 200]}")
+        Outcome.new(state: :failed, signature: signature, message: MESSAGES[:failed], err: chain["err"],
+                    detail: ErrorDetail.for(chain["err"]))
+      elsif chain.nil? && Time.current.to_f > ticket.fetch("built_at") + LAPSE
+        Outcome.new(state: :expired, signature: signature, message: MESSAGES[:expired])
+      else
+        Outcome.new(state: :sent_unconfirmed, signature: signature, message: MESSAGES[:pending])
+      end
+    end
+  end
+end
