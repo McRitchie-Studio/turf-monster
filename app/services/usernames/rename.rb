@@ -56,7 +56,9 @@ module Usernames
       expired: "The rename was not sent in time, so your name did not change. Please try again.",
       refused: "That transaction did not match your rename, so it was not sent. Please start the rename again.",
       busy: "Solana is busy right now. Please try again in a moment.",
-      in_flight: "Your last rename is still confirming on Solana. Please try again in a few minutes."
+      in_flight: "Your last rename is still confirming on Solana. Please try again in a few minutes.",
+      claimed: "Someone is claiming that username right now. Please pick another.",
+      name_taken: "That username was taken while your rename confirmed, so your name did not change. Please pick another."
     }.freeze
 
     def self.rows_for(user)
@@ -109,6 +111,7 @@ module Usernames
     def prepare!(user:, username:)
       self.class.rows_for(user).where(status: "submitted").find_each { |row| status(row) }
       raise Busy, MESSAGES[:in_flight] if self.class.rows_for(user).where(status: "submitted").exists?
+      raise Refused, MESSAGES[:claimed] if claimed_by_another?(user, username)
 
       built = vault.build_set_username(user.solana_address, username)
       wire = built.fetch(:serialized_tx)
@@ -136,6 +139,7 @@ module Usernames
     def relay!(row, user:, signed_wire:, encoding: :base58)
       assert_owner!(row, user)
       return status(row) unless row.pending?
+      raise Refused, MESSAGES[:claimed] if claimed_by_another?(user, username_for(row))
 
       message =
         begin
@@ -216,6 +220,7 @@ module Usernames
 
       user = row.target
       signature = landed.signature
+      collided = nil
       begin
         Solana::TxVerifier.verify!(
           signature: signature,
@@ -245,10 +250,25 @@ module Usernames
         # Newest wins: an older rename that is finalized late must not write
         # over the name a later one already set.
         newer = self.class.rows_for(user).where(status: "confirmed").where("id > ?", row.id).exists?
-        user.update!(username: username_for(row)) unless newer
+        # `update`, not `update!`: a name another account took while this one
+        # confirmed fails validation, and that is an outcome to record, not an
+        # error to retry every two minutes. #prepare! keeps two open renames
+        # off one name, so this is the narrow case of a name taken by a path
+        # that does not come through here. The chain holds the new name and
+        # the database keeps the old one; it is reported for an operator.
+        unless newer || user.update(username: username_for(row))
+          collided = user.errors.full_messages.first
+          user.restore_attributes
+          row.update!(status: "failed", tx_signature: signature)
+          next
+        end
         row.update!(status: "confirmed", tx_signature: signature, broadcast_at: row.broadcast_at || Time.current)
       end
 
+      if collided
+        self.class.report(RuntimeError.new("rename #{row.slug} landed on chain but the name could not be saved: #{collided}"), row)
+        return outcome(:failed, row, signature: signature, message: MESSAGES[:name_taken])
+      end
       row.confirmed? ? outcome(:confirmed, row, signature: signature) : outcome(row.status.to_sym, row, signature: signature)
     end
 
@@ -282,6 +302,23 @@ module Usernames
 
       Rails.logger.warn("[rename][refused] #{row&.slug} user=#{user&.id} reason=not_owner")
       raise Refused, MESSAGES[:refused]
+    end
+
+    # Another account has SENT a rename to this name that is not settled yet.
+    # Uniqueness is the database's rule, not the program's, so two wires for
+    # one name would both land and only one could be saved. Only a sent rename
+    # holds a name: a wire that was built and never signed holds nothing, so
+    # nobody can keep a name from others by asking and walking away.
+    def claimed_by_another?(user, username)
+      wanted = username.to_s.downcase
+      PendingTransaction.where(tx_type: TX_TYPE, status: "submitted")
+                        .where("created_at > ?", GIVE_UP_AFTER.ago)
+                        .where.not(target: user)
+                        .any? do |row|
+                          username_for(row).downcase == wanted
+                        rescue JSON::ParserError
+                          false # a row that cannot be read claims nothing; the sweep reports it
+                        end
     end
 
     def username_for(row)
@@ -336,10 +373,10 @@ module Usernames
       row.reload
     end
 
-    def outcome(state, row, signature: nil)
+    def outcome(state, row, signature: nil, message: nil)
       state = :failed unless %i[confirmed pending failed expired].include?(state)
       Outcome.new(state: state, signature: signature || expected_signature(row),
-                  username: username_for(row), message: MESSAGES[state])
+                  username: username_for(row), message: message || MESSAGES[state])
     end
   end
 end

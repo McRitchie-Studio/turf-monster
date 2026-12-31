@@ -284,6 +284,55 @@ class Usernames::RenameTest < ActiveSupport::TestCase
     assert_equal "newername", @user.reload.username
   end
 
+  # ── one name, two accounts ───────────────────────────────────────────────
+  #
+  # The program does not hold names unique; the database does. Two renames to
+  # one name would both land on chain and only one could be saved.
+
+  test "a name another account has sent a rename for cannot be asked for or relayed" do
+    rival, rival_wallet = wallet_user
+    mine = prepare
+    theirs = prepare(NAME, user: rival)
+    @service.relay!(theirs, user: rival, signed_wire: wallet_sign(theirs.serialized_tx, rival_wallet))
+    sends = @client.count(:send_transaction)
+
+    error = assert_raises(Usernames::Rename::Refused) do
+      @service.relay!(mine, user: @user, signed_wire: wallet_sign(mine.serialized_tx, @wallet))
+    end
+    assert_match(/claiming that username right now/, error.message)
+    assert_equal sends, @client.count(:send_transaction), "the second wire for the name is never sent"
+
+    assert_raises(Usernames::Rename::Refused) { prepare(NAME.upcase) }
+    assert_equal "pending", mine.reload.status
+  end
+
+  test "a rename that was built and never signed holds no name" do
+    rival, = wallet_user
+    prepare(NAME, user: rival)
+
+    assert_nothing_raised { prepare }
+  end
+
+  test "a landed rename whose name was taken meanwhile is failed and reported, not retried for ever" do
+    row = prepare
+    User.create!(email: "taker@mcritchie.studio").update_columns(username: NAME)
+    @client.status = RelayStubClient::CONFIRMED
+    reported = []
+
+    result = Usernames::Rename.stub(:report, ->(error, reported_row) { reported << [error.message, reported_row] }) do
+      @service.finalize!(row)
+    end
+
+    assert_equal :failed, result.state
+    assert_match(/taken while your rename confirmed/, result.message)
+    assert_equal @was, @user.reload.username
+    assert_equal "failed", row.reload.status
+    assert_equal 1, reported.length
+    assert_match(/landed on chain but the name could not be saved/, reported.first.first)
+
+    assert_equal 0, Usernames::Rename.sweep(client: @client).values.sum, "a closed row is not swept again"
+  end
+
   # ── the sweep: no browser needed ─────────────────────────────────────────
 
   test "the sweep finalizes a rename the wallet sent after the tab closed" do
