@@ -242,8 +242,9 @@ At minimum, `.env` needs:
 - `MANAGED_WALLET_ENCRYPTION_KEY`
 
 `SOLANA_PUBLIC_RPC_URL` is optional and normally unset locally — it is the
-BROWSER-facing endpoint, and locally `SOLANA_RPC_URL` carries no credential, so
-the browser is handed the same URL. See "RPC endpoints — server vs browser" in
+BROWSER-facing endpoint, read only by the two admin vault pages since
+2026-12-31 (no player page is handed an RPC URL). Locally `SOLANA_RPC_URL`
+carries no credential, so those pages are handed the same URL. See "RPC endpoints — server vs browser" in
 `docs/SOLANA.md`.
 
 ### Object storage (Cloudflare R2)

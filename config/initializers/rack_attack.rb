@@ -278,9 +278,9 @@ class Rack::Attack
   end
 
   ### Throttle: username update — squatting / spam prevention (prelaunch audit H5)
-  # On-chain set_username costs admin SOL when server-signs; throttling caps
-  # spend. Phantom-cosigned path costs the user instead but still rate-limited
-  # for spam control.
+  # On-chain set_username costs admin SOL on BOTH paths: the admin is the fee
+  # payer of the managed-wallet rename and of the wallet-signed one
+  # (Vault#build_set_username), so throttling caps spend on each.
   throttle("update_username/ip", limit: 10, period: 1.minute) do |req|
     req.ip if req.post? && req.path == "/account/update_username"
   end
