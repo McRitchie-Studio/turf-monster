@@ -114,10 +114,10 @@
         // auth/account/wallet request+response bodies (SIWS sigs, emails, tokens) to the
         // third-party recorder, nor a chat's words or a take's transcript (docs/AGENT_CHAT.md).
         //
-        // The api-key rule is now DEFENCE IN DEPTH rather than the primary guard: since
-        // redact-helius-key-from-browser the client is handed a credential-free endpoint
-        // (Solana::Config.public_rpc_url), so no keyed URL should reach a client request
-        // at all. Keep the rule — it costs nothing and covers any future rail that
+        // The api-key rule is DEFENCE IN DEPTH rather than the primary guard: the
+        // client is handed no RPC endpoint at all (the server relays and
+        // confirms every wallet-signed transaction), so no keyed URL should
+        // reach a client request. Keep the rule — it costs nothing and covers any future rail that
         // reintroduces one. Defensive (try/catch) so a field-shape change can
         // only under-record, never throw or break init.
         window.LogRocket && window.LogRocket.init('jodsqq/mcritchie-studio', {
@@ -1567,12 +1567,12 @@
                                must use QA_ENV instead of Rails.env directly.
         - data-solana-cluster: a build-time constant, used as a small inline
                                default by the solanaModal store init
-        NO data-solana-rpc-url. The body used to carry the browser's RPC
-        endpoint (Solana::Config.public_rpc_url) for inline TX flows that built
-        a web3.js Connection. On mainnet that resolved to the public cluster
+        NO data-solana-rpc-url. The body used to carry a browser RPC
+        endpoint (a resolver in Solana::Config, since deleted) for inline TX
+        flows that built a web3.js Connection. On mainnet that resolved to the public cluster
         endpoint, which answers 403 to a browser, and the keyed provider URL
         must never be rendered. No page makes a Solana RPC call now: the
-        server broadcasts and confirms (Solana::SignedRelay). Guard:
+        server broadcasts and confirms (Solana::SignedRelay, OperatorRelay). Guard:
         test/integration/no_browser_rpc_guard_test.rb.
         loggedIn is NO LONGER on the body — the one reader (invite-link
         handler above) now consumes #session-context JSON directly. %>

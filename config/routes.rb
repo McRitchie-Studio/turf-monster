@@ -707,6 +707,17 @@ Rails.application.routes.draw do
     end
   end
 
+  # The operator's vault actions are SENT BY THE SERVER (Solana::OperatorRelay):
+  # the page posts the wallet-signed wire to `relay` and reads `relay_status`.
+  # Beside vault_init and vault_state above in everything but position: down
+  # here for the same no-citation-moves reason.
+  namespace :admin do
+    post "vault_init/relay",         to: "vault_init#relay",         as: :relay_vault_init
+    post "vault_init/relay_status",  to: "vault_init#relay_status",  as: :relay_status_vault_init
+    post "vault_state/relay",        to: "vault_state#relay",        as: :relay_vault_state
+    post "vault_state/relay_status", to: "vault_state#relay_status", as: :relay_status_vault_state
+  end
+
   # Test-only endpoints — exercised by Playwright e2e specs to seed
   # OAuth mock payloads and force referral cache values without staging
   # full signup flows. Guarded to non-production so Playwright (which runs
@@ -723,6 +734,9 @@ Rails.application.routes.draw do
     post "test/seed_contests",            to: "test#seed_contests"
     post "test/clear_seeded_contests",    to: "test#clear_seeded_contests"
     post "test/stage_reserves",           to: "test#stage_reserves"
+    post "test/stage_operator_chain",     to: "test#stage_operator_chain"
+    post "test/retune_operator_chain",    to: "test#retune_operator_chain"
+    get  "test/operator_chain_calls",     to: "test#operator_chain_calls"
     post "test/set_pending_signatures",   to: "test#set_pending_signatures"
     get  "test/treasury_layout_harness",  to: "test#treasury_layout_harness"
     post "test/grant_managed_wallet",     to: "test#grant_managed_wallet"

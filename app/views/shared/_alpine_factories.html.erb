@@ -1145,10 +1145,21 @@
         } else if (p.step === "awaiting-cdp" && data.to_address) {
           // CDP knows about the sell + gave us the destination — send time.
           this._setStep("send");
-        } else if (p.step === "send" && (data.status === "sending" || data.status === "sent")) {
-          // Send confirmed elsewhere (another tab / the return page) — follow it.
+        } else if (p.step === "send" && (data.status === "sent" || (data.status === "sending" && !this._ownsSend()))) {
+          // Send made elsewhere (another tab / the return page) — follow it.
           this._setStep("settling");
         }
+      },
+      // Is the `sending` this poll reads THIS TAB's own send? Then the send
+      // step stays: phantomSend moves on itself once the server confirms, and
+      // if the send fails or expires it must still be on screen, because the
+      // server's sentence and the button to start again both live there. The
+      // row stays `sending` after a failed send (only #cosign rewinds it), so
+      // following it to "settling" hid the error and removed the retry.
+      // A retry is safe to offer: /cdp/offramp/prepare_send builds a second
+      // transfer only when the chain says the first is dead.
+      _ownsSend() {
+        return this.sendBusy || !!this.props.sendError;
       },
       _finish(success, data) {
         this._stopPoll();

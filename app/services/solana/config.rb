@@ -63,82 +63,42 @@ module Solana
     end
 
     # ------------------------------------------------------------------
-    # The BROWSER-facing RPC endpoint. Never `RPC_URL`.
+    # THERE IS NO BROWSER-FACING RPC ENDPOINT.
     # ------------------------------------------------------------------
     #
-    # THE BUG THIS CLOSES (redact-helius-key-from-browser). Six surfaces
-    # emitted `RPC_URL` verbatim into the response body — `body[data-solana-
-    # rpc-url]` in both layouts, `#cosign-config[data-rpc-url]` on the three
-    # admin cosign pages, and `@page_config[:rpc_url]` on the PUBLIC
-    # proof-of-reserves page, which additionally renders it as visible text.
-    # On `turf-monster-mainnet` that constant is a Helius endpoint carrying an
-    # `api-key` query param, so every page load shipped a paid-provider
-    # credential to every browser, logged in or not.
+    # `RPC_URL` is the server's, and on `turf-monster-mainnet` it carries the
+    # provider's api-key. It is never rendered: the rakes redact it before
+    # printing (`redact_rpc_url`), and no page, layout or script is handed it.
     #
-    # The codebase already knew the constant was secret-bearing: the
-    # `solana:health` / `solana:preflight` rakes redact it before printing to a
-    # TERMINAL (they now share `redact_rpc_url` below). The DOM was the one
-    # place that did not.
-    #
-    # WHY A SEPARATE ENDPOINT RATHER THAN A PROXY. The client signs and submits
-    # its own transactions (Phantom -> `sendRawTransaction`) and polls
-    # `getSignatureStatuses` directly (see app/javascript/solana_utils.js);
-    # proxying all of that through Rails would put an availability-critical
-    # JSON-RPC relay in the request path for a problem an env var solves. So
-    # the server keeps its keyed endpoint and the browser gets its own.
+    # This file used to resolve a second endpoint for the browser
+    # (`public_rpc_url`, from `SOLANA_PUBLIC_RPC_URL`). It is gone, with the
+    # variable. On mainnet it resolved to the public cluster endpoint, which
+    # answers 403 to any request that carries an `Origin` header, so every
+    # flow that sent or confirmed from a page failed there: the Phantom
+    # cash-out, the rename, and last the operator's pause. The server sends
+    # and confirms every one of them now (Solana::SignedRelay,
+    # Solana::OperatorRelay), through `Config.client`.
+    # test/integration/no_browser_rpc_guard_test.rb holds that, with no
+    # exception.
 
-    # Canonical public endpoints, per cluster. Rate-limited and credential-free
-    # — safe to hand to a browser, and the last resort of `public_rpc_url`.
+    # The clusters' public endpoints. SERVER-SIDE reads only (Solana::
+    # QaSignerRotation reads devnet through one). Never handed to a page.
     PUBLIC_CLUSTER_RPC_URLS = {
       "mainnet-beta" => "https://api.mainnet-beta.solana.com",
       "testnet"      => "https://api.testnet.solana.com",
       "devnet"       => "https://api.devnet.solana.com"
     }.freeze
 
-    # Used when NETWORK names a cluster with no canonical endpoint (localnet,
-    # or a typo). Devnet is the safe landing: it is the same value dev/test
-    # already default `RPC_URL` to.
-    DEFAULT_PUBLIC_RPC_URL = PUBLIC_CLUSTER_RPC_URLS.fetch("devnet")
-
     # A path segment this long and this opaque is a provider key, not a route.
     # Alchemy's is 32 chars, QuickNode's 32+; the longest real RPC path segment
     # in play is "v2" (2).
     OPAQUE_TOKEN_MIN_LENGTH = 20
 
-    # True when `url` carries anything that could be a credential.
-    #
-    # Deliberately BROAD and fail-closed. A false positive costs a slower
-    # public endpoint and is fixed by setting SOLANA_PUBLIC_RPC_URL; a false
-    # negative ships a paid-provider key to every browser. The three shapes:
-    #   - query string — Helius (`?api-key=…`), Ankr, Triton
-    #   - userinfo     — `https://user:pass@rpc.example.com`
-    #   - path token   — Alchemy (`/v2/<key>`), QuickNode (`/<hash>/`)
-    # An unparseable URL is treated as credentialed: we do not guess about a
-    # string we are about to put in front of the public.
-    def self.credentialed_rpc_url?(url)
-      return false if url.blank?
-
-      uri = URI.parse(url.to_s)
-      # Not http(s)-with-a-host = unusable: web3.js throws "Endpoint URL must
-      # start with `http:` or `https:`" and every client TX flow dies. Fail
-      # closed so a schemeless paste falls back to the public endpoint rather
-      # than being served. Solana::Client::InsecureRpcUrlError is the server's
-      # copy of this guard; the browser path had none.
-      return true unless uri.is_a?(URI::HTTP) && uri.host.present?
-      return true if uri.userinfo.present?
-      return true if uri.query.present?
-
-      uri.path.to_s.split("/").any? { |segment| opaque_token?(segment) }
-    rescue URI::Error
-      true
-    end
-
     # Log/terminal-safe rendering: drops userinfo, blanks every query VALUE
     # (keys stay, so the operator can still see WHICH param it was), and masks
-    # opaque path tokens. Shared by `solana:health`, `solana:preflight`, and
-    # the dropped-credential warning below — each of which used to carry its
-    # own `api-key=` regex that a `token=`-style provider would walk straight
-    # through.
+    # opaque path tokens. Shared by `solana:health` and `solana:preflight`,
+    # each of which used to carry its own `api-key=` regex that a
+    # `token=`-style provider would walk straight through.
     def self.redact_rpc_url(url)
       return "" if url.blank?
 
@@ -225,51 +185,6 @@ module Solana
       fragments.select { |fragment| opaque_token?(fragment) }.uniq
     end
     private_class_method :credential_fragments
-
-    # The RPC endpoint handed to the BROWSER.
-    #
-    # Resolution order — every step passes through `credentialed_rpc_url?`:
-    #   1. `SOLANA_PUBLIC_RPC_URL`, an endpoint provisioned FOR the browser (a
-    #      domain-restricted provider key, or a paid public tier).
-    #   2. `RPC_URL`, when it carries no credential. This is what keeps dev,
-    #      test and QA byte-identical: their RPC_URL is the public devnet
-    #      endpoint, so the browser receives exactly what it received before.
-    #   3. The cluster's canonical public endpoint.
-    #
-    # Step 1 is CHECKED, not trusted. A credential pasted into
-    # SOLANA_PUBLIC_RPC_URL by mistake is DROPPED (and logged, redacted)
-    # instead of served — the guard has to bite at the emission, not rely on
-    # the operator having remembered. That is the difference between this and
-    # simply renaming the variable.
-    #
-    # NOT CHECKED: that the public endpoint names the same CLUSTER as
-    # SOLANA_RPC_URL. Verifying that means a genesis-hash RPC round trip, which
-    # is the OPSEC-039 initializer's job (config/initializers/
-    # solana_network_alignment.rb) and does not belong on a render path. The
-    # defaults are network-keyed so omission cannot cross clusters; an explicit
-    # SOLANA_PUBLIC_RPC_URL can, so set it per app, not per fleet.
-    #
-    # Computed per call rather than pinned to a load-time constant like
-    # RPC_URL: it is one URI parse per render, and a method keeps the
-    # resolution unit-testable without constant surgery — the `rpc_url` and
-    # `network` arguments exist for the tests, and nothing in app code passes
-    # them.
-    def self.public_rpc_url(rpc_url = RPC_URL, network = NETWORK)
-      candidate = ENV["SOLANA_PUBLIC_RPC_URL"].presence
-      if candidate
-        return candidate unless credentialed_rpc_url?(candidate)
-
-        Rails.logger.warn(
-          "[opsec] SOLANA_PUBLIC_RPC_URL carries a credential " \
-          "(#{redact_rpc_url(candidate)}) and was DROPPED — that value is " \
-          "served to browsers. Falling back to the public #{network} endpoint."
-        )
-      end
-
-      return rpc_url unless credentialed_rpc_url?(rpc_url)
-
-      PUBLIC_CLUSTER_RPC_URLS.fetch(network, DEFAULT_PUBLIC_RPC_URL)
-    end
 
     # OPSEC-012's sibling: `SOLANA_NETWORK` required in production.
     #
@@ -569,8 +484,7 @@ module Solana
     # single `heroku config:set SOLANA_SQUADS_VAULT_PDA=` would make the key
     # present-and-empty, which `ENV.fetch(k, default)` would resolve to "".
     #
-    # A METHOD, not a constant, for exactly the reason `public_rpc_url` is one:
-    # the resolution has to be exercisable across BOTH clusters without constant
+    # A METHOD, not a constant: the resolution has to be exercisable across BOTH clusters without constant
     # surgery. The `network` argument exists for the tests; nothing in app code
     # passes it.
     #
@@ -707,7 +621,7 @@ module Solana
     # production). Parse via expected_idl_hashes / idl_hash_acceptable?.
     EXPECTED_IDL_HASH = ENV.fetch("EXPECTED_IDL_HASH", "")
 
-    # Shared by credentialed_rpc_url? and redact_rpc_url so the two agree on
+    # Shared by redact_rpc_url and credential_fragments so the two agree on
     # what "looks like a key" means.
     def self.opaque_token?(segment)
       segment.to_s.length >= OPAQUE_TOKEN_MIN_LENGTH && segment.match?(/\A[A-Za-z0-9_-]+\z/)

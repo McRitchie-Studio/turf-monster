@@ -40,6 +40,9 @@ class TestController < ApplicationController
     # UNDO #set_signing_csp: the switch is process-wide, so it lasts one spec file.
     Rails.configuration.x.signing_csp_enforced = SIGNING_CSP_ENFORCED_AT_BOOT
 
+    # UNDO #stage_operator_chain: the staged chain is process-wide too.
+    cleared << "operator_chain" if self.class.unstage_operator_chain!
+
     # UNDO #warm_entry_tokens' cache-store swap. That endpoint replaces the test
     # env's :null_store with a live MemoryStore so a cache-first page can render,
     # and the swap is PROCESS-WIDE and permanent — the e2e lane runs one shared
@@ -441,6 +444,126 @@ class TestController < ApplicationController
     snapshot = Solana::ReserveReader.new(client: client).snapshot(targets)
     render json: { ok: true, status: snapshot.status, contests: targets.size, provider_calls: client.calls.length,
                    store: Rails.cache.class.name }
+  end
+
+  # ── THE OPERATOR'S VAULT PAGES, ON A STAGED CHAIN ─────────────────────────
+  #
+  # e2e/admin_vault_server_broadcast.spec.js drives /admin/vault_state and
+  # /admin/vault_init for real: the real pages, the real build, relay, status
+  # and confirm actions, the real Solana::OperatorRelay. Only the chain is
+  # staged, because the e2e stack's RPC is a dead loopback:
+  #
+  #   * `Solana::Config.client` answers a RelayStubClient (test/support), so a
+  #     "send" is recorded and goes nowhere;
+  #   * `Solana::Vault#read_vault_state` answers the staged VaultState
+  #     (`vault`: active | paused | uninitialized), seating the spec's wallets;
+  #   * the spec's wallets join `Solana::Config::MULTISIG_SIGNERS`, which the
+  #     build actions check a cosigner against.
+  #
+  # NO REAL KEY AND NO REAL CLUSTER. The server signs its slot with the
+  # test-env key (Solana::Keypair::TEST_ADMIN_SEED) and the browser with keys
+  # the spec derives from fixed seeds.
+  #
+  # `chain` says what the staged cluster answers from now on:
+  #
+  #   silent     takes the send; has no status for it yet (the default)
+  #   confirmed  the status reads confirmed
+  #   failed     the status reads an on-chain error (6046, InsufficientSigners)
+  #   refuse     the simulation refuses the wire (6046)
+  #   send_down  the send times out
+  #   unread     the status read fails
+  #
+  # Process-wide, like #stage_reserves: the lane runs one server and one
+  # worker. #reseed removes it; so does `chain: off`.
+  STAGED_CHAIN_ERR = { "InstructionError" => [2, { "Custom" => 6046 }] }.freeze
+
+  module StagedOperatorClient
+    def client(**options)
+      TestController.staged_operator_chain&.fetch(:client) || super
+    end
+  end
+
+  module StagedVaultState
+    def read_vault_state(**options)
+      staged = TestController.staged_operator_chain
+      staged ? staged[:vault_state] : super
+    end
+  end
+
+  class << self
+    attr_accessor :staged_operator_chain
+
+    def unstage_operator_chain!
+      staged = staged_operator_chain
+      return false unless staged
+
+      staged[:seated].each { |key| Solana::Config::MULTISIG_SIGNERS.delete(key) }
+      self.staged_operator_chain = nil
+      true
+    end
+  end
+
+  def stage_operator_chain
+    require Rails.root.join("test/support/relay_stub_client").to_s
+    self.class.unstage_operator_chain!
+    return render json: { ok: true, staged: false } if params[:chain] == "off"
+
+    Solana::Config.singleton_class.prepend(StagedOperatorClient) unless Solana::Config.singleton_class < StagedOperatorClient
+    Solana::Vault.prepend(StagedVaultState) unless Solana::Vault < StagedVaultState
+
+    wallets = params[:wallets].to_s.split(",").map(&:strip).reject(&:blank?)
+    seated = wallets - Solana::Config::MULTISIG_SIGNERS
+    Solana::Config::MULTISIG_SIGNERS.concat(seated)
+
+    client = RelayStubClient.new
+    case params[:chain].to_s
+    when "confirmed" then client.status = RelayStubClient::CONFIRMED
+    when "failed" then client.status = { "err" => STAGED_CHAIN_ERR, "confirmationStatus" => "confirmed" }
+    when "refuse" then client.simulation = { "err" => STAGED_CHAIN_ERR, "logs" => [] }
+    when "send_down" then client.send_answer = Solana::Client::RpcError.new("Net::ReadTimeout")
+    when "unread" then client.status = Solana::Client::RpcError.new("HTTP 503")
+    end
+    admin = Solana::Keypair.admin.to_base58
+    signers = [admin, *wallets]
+    vault_state =
+      unless params[:vault] == "uninitialized"
+        { pda: Solana::Keypair.encode_base58(Solana::Vault.new(client: client).vault_state_pda.first),
+          signers: signers.first(3), signers_ext: signers.drop(3), signer_slots: signers, active_signers: signers,
+          active_signer_count: signers.length, threshold: 2, paused: params[:vault] == "paused",
+          usdc_mint: Solana::Config::USDC_MINT, usdt_mint: Solana::Config::USDT_MINT,
+          treasury_authority: Solana::Config.squads_vault_pda, accepted_currencies: [], registered_currencies: [] }
+      end
+
+    self.class.staged_operator_chain = { client: client, vault_state: vault_state, seated: seated }
+    render json: { ok: true, staged: true, admin: admin, vault: params[:vault].presence || "active", chain: params[:chain].presence || "silent" }
+  end
+
+  # What the staged chain was asked to do, for the spec to assert on: every
+  # wire the SERVER sent, and how often it simulated and read a status.
+  # #retune_operator_chain changes the staged answers and keeps this record.
+  def operator_chain_calls
+    staged = self.class.staged_operator_chain
+    return render json: { staged: false } unless staged
+
+    client = staged[:client]
+    render json: { staged: true, sent: client.sent, simulated: client.count(:simulate_transaction),
+                   status_reads: client.count(:confirm_transaction) }
+  end
+
+  # Change what the staged chain answers WITHOUT replacing it, so a spec can
+  # watch one transaction go from unconfirmed to its final state.
+  def retune_operator_chain
+    staged = self.class.staged_operator_chain
+    return render json: { error: "no staged chain" }, status: :unprocessable_entity unless staged
+
+    client = staged[:client]
+    case params[:chain].to_s
+    when "confirmed" then client.status = RelayStubClient::CONFIRMED
+    when "failed" then client.status = { "err" => STAGED_CHAIN_ERR, "confirmationStatus" => "confirmed" }
+    when "unread" then client.status = Solana::Client::RpcError.new("HTTP 503")
+    when "silent" then client.status = nil
+    end
+    render json: { ok: true, chain: params[:chain] }
   end
 
   # Give the signed-in user a managed (custodial) wallet — i.e. make them a

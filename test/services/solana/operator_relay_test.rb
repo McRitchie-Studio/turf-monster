@@ -1,0 +1,388 @@
+require "test_helper"
+
+# [unit] Solana::OperatorRelay against a stubbed RPC: the pause, unpause and
+# initialize wires it admits, each one it refuses, and exactly what it tells
+# the operator after a send.
+#
+# Every wire is a real transaction built by the real Solana::Vault and signed
+# by keys the test holds. A forged wire is signed by EVERY key it names, so it
+# is refused by the check that names it and not by a bad signature.
+class Solana::OperatorRelayTest < ActiveSupport::TestCase
+  include ActiveSupport::Testing::TimeHelpers
+
+  ADMIN_ID = 7
+  REASON = "settle bug".freeze
+
+  setup do
+    @client = RelayStubClient.new
+    @vault = Solana::Vault.new(client: @client)
+    @service = Solana::OperatorRelay.new(client: @client)
+    @admin = Solana::Keypair.admin
+    @cosigner = Solana::Keypair.generate
+    @extra = Solana::Keypair.generate
+    @built = @vault.build_pause_vault(cosigner_pubkey: @cosigner.to_base58, reason: REASON)[:serialized_tx]
+    @facts = { fee_payer: @admin.to_base58, cosigner: @cosigner.to_base58, reason: REASON }
+    @ticket = ticket("pause", @built, @facts)
+  end
+
+  def ticket(action, wire, facts, admin_id: ADMIN_ID)
+    Solana::OperatorRelay.issue(action: action, wire: wire, admin_id: admin_id, facts: facts)
+  end
+
+  # Fill each wallet's slot of a built wire, as Phantom does. Base64, the form
+  # cosign_signatures.js posts.
+  def sign(wire, *wallets)
+    bytes = Base64.strict_decode64(wire)
+    wallets.each_with_index do |wallet, index|
+      bytes = Solana::Transaction.cosign_wire(bytes, signer: wallet, require_complete: index == wallets.size - 1)
+    end
+    Base64.strict_encode64(bytes)
+  end
+
+  def relay(signed, token: @ticket, admin_id: ADMIN_ID, **options)
+    @service.relay!(token: token, signed_wire: signed, admin_id: admin_id, **options)
+  end
+
+  def refused(signed, **options)
+    assert_raises(Solana::OperatorRelay::Refused) { relay(signed, **options) }.tap do
+      assert_empty @client.sent, "a refused wire was sent"
+      assert_equal 0, @client.count(:simulate_transaction), "a refused wire was simulated"
+    end.reason
+  end
+
+  def built_message(wire = @built)
+    Solana::WireMessage.parse_base64(wire)
+  end
+
+  # The built vault instruction, as Transaction#add_instruction takes it.
+  def built_instruction(wire = @built, signers: [@admin.to_base58, @cosigner.to_base58])
+    ix = built_message(wire).instructions.last
+    {
+      program_id: ix[:program_id],
+      accounts: ix[:accounts].map do |key|
+        { pubkey: key, is_signer: signers.include?(Solana::Keypair.encode_base58(key)), is_writable: true }
+      end,
+      data: ix[:data]
+    }
+  end
+
+  # A fully signed transaction that is NOT the built one, on its blockhash
+  # unless told otherwise, carrying the built ComputeBudget pair.
+  def forged(signers: [@admin, @cosigner], blockhash: built_message.recent_blockhash_base58)
+    tx = Solana::Transaction.new
+    tx.set_recent_blockhash(blockhash)
+    signers.each { |key| tx.add_signer(key) }
+    built_message.instructions.first(2).each { |ix| tx.add_instruction(program_id: ix[:program_id], accounts: [], data: ix[:data]) }
+    yield tx
+    Base64.strict_encode64(tx.serialize)
+  end
+
+  # ── the pin and the builders agree ───────────────────────────────────────
+
+  test "the expected pause, unpause and initialize data are what the builders put on the wire" do
+    assert_equal built_message.instructions.last[:data],
+                 Solana::OperatorRelay.instruction_data("pause", @facts.stringify_keys).b
+
+    unpause = @vault.build_unpause_vault(cosigner_pubkey: @cosigner.to_base58, extra_cosigners: [@extra.to_base58])[:serialized_tx]
+    assert_equal built_message(unpause).instructions.last[:data], Solana::OperatorRelay.instruction_data("unpause", {}).b
+
+    signers = [@cosigner, @extra, Solana::Keypair.generate].map(&:to_base58)
+    treasury = Solana::Keypair.generate.to_base58
+    init = @vault.build_initialize_vault(creator_pubkey: @cosigner.to_base58, signers: signers, threshold: 2,
+                                         treasury_authority: treasury)[:serialized_tx]
+    assert_equal built_message(init).instructions.last[:data],
+                 Solana::OperatorRelay.instruction_data("initialize", "signers" => signers, "threshold" => 2,
+                                                                      "treasury_authority" => treasury).b
+  end
+
+  test "a builder's transaction signature is the one recorded at build, whoever signs after" do
+    # A transaction's id is its fee payer's signature. The builders sign that
+    # slot, so the id is known before any wallet sees the wire, and a wallet's
+    # signature cannot change it.
+    recorded = Solana::SignedRelay.built_signature(@built)
+    assert recorded.present?
+    assert_equal recorded, built_message(sign(@built, @cosigner)).signature
+
+    unpause = @vault.build_unpause_vault(cosigner_pubkey: @cosigner.to_base58, extra_cosigners: [@extra.to_base58])[:serialized_tx]
+    assert_equal Solana::SignedRelay.built_signature(unpause), built_message(sign(unpause, @cosigner, @extra)).signature
+
+    wallet = Solana::Keypair.generate
+    rename = @vault.build_set_username(wallet.to_base58, "pinnedname")[:serialized_tx]
+    assert_equal Solana::SignedRelay.built_signature(rename), built_message(sign(rename, wallet)).signature
+  end
+
+  # ── what it sends ────────────────────────────────────────────────────────
+
+  test "pause: verifies, simulates and sends the wire the operator signed, once" do
+    signed = sign(@built, @cosigner)
+    outcome = relay(signed)
+
+    assert_equal :sent_unconfirmed, outcome.state
+    assert_equal Solana::SignedRelay.built_signature(@built), outcome.signature
+    assert_equal [signed], @client.sent
+    assert_equal 1, @client.count(:simulate_transaction)
+  end
+
+  test "unpause: admits the wire once both of the operator's wallets have signed it" do
+    built = @vault.build_unpause_vault(cosigner_pubkey: @cosigner.to_base58, extra_cosigners: [@extra.to_base58])[:serialized_tx]
+    token = ticket("unpause", built, { fee_payer: @admin.to_base58, cosigner: @cosigner.to_base58, extras: [@extra.to_base58] })
+
+    assert_equal :sent_unconfirmed, relay(sign(built, @cosigner, @extra), token: token).state
+    assert_equal 1, @client.sent.size
+  end
+
+  test "unpause: refuses a wire one wallet short" do
+    built = @vault.build_unpause_vault(cosigner_pubkey: @cosigner.to_base58, extra_cosigners: [@extra.to_base58])[:serialized_tx]
+    token = ticket("unpause", built, { fee_payer: @admin.to_base58, cosigner: @cosigner.to_base58, extras: [@extra.to_base58] })
+    one_short = Base64.strict_encode64(
+      Solana::Transaction.cosign_wire(Base64.strict_decode64(built), signer: @cosigner, require_complete: false)
+    )
+
+    assert_equal "signature_missing", refused(one_short, token: token)
+  end
+
+  test "initialize: admits the wire the creator signed" do
+    signers = [@cosigner, @extra, Solana::Keypair.generate].map(&:to_base58)
+    treasury = Solana::Keypair.generate.to_base58
+    built = @vault.build_initialize_vault(creator_pubkey: @cosigner.to_base58, signers: signers, threshold: 2,
+                                          treasury_authority: treasury)[:serialized_tx]
+    token = ticket("initialize", built, { fee_payer: @admin.to_base58, creator: @cosigner.to_base58, signers: signers,
+                                          threshold: 2, treasury_authority: treasury })
+
+    assert_equal :sent_unconfirmed, relay(sign(built, @cosigner), token: token).state
+  end
+
+  test "initialize: refuses a wire that seats other signers than the ticket names" do
+    signers = [@cosigner, @extra, Solana::Keypair.generate].map(&:to_base58)
+    treasury = Solana::Keypair.generate.to_base58
+    built = @vault.build_initialize_vault(creator_pubkey: @cosigner.to_base58, signers: signers, threshold: 2,
+                                          treasury_authority: treasury)[:serialized_tx]
+    # The ticket's facts are the second, independent source. A ticket whose
+    # facts disagree with its own wire is refused, whatever was signed.
+    token = ticket("initialize", built, { fee_payer: @admin.to_base58, creator: @cosigner.to_base58,
+                                          signers: signers.reverse, threshold: 2, treasury_authority: treasury })
+
+    assert_equal "wrong_instruction", refused(sign(built, @cosigner), token: token)
+  end
+
+  # ── what it refuses ──────────────────────────────────────────────────────
+
+  test "refuses a wire the operator's wallet has not signed: it cannot fill a slot" do
+    assert_equal "signature_missing", refused(@built)
+  end
+
+  test "refuses a forged wallet signature" do
+    bytes = Base64.strict_decode64(sign(@built, @cosigner)).b
+    bytes[1 + 64, 64] = SecureRandom.random_bytes(64)
+    assert_equal "signature_invalid", refused(Base64.strict_encode64(bytes))
+  end
+
+  test "refuses the wrong authority: a pause signed by another wallet" do
+    other = Solana::Keypair.generate
+    theirs = @vault.build_pause_vault(cosigner_pubkey: other.to_base58, reason: REASON)[:serialized_tx]
+
+    assert_equal "signer_set_mismatch", refused(sign(theirs, other))
+  end
+
+  test "refuses a ticket whose facts name a cosigner the wire does not" do
+    other = Solana::Keypair.generate
+    token = ticket("pause", @built, @facts.merge(cosigner: other.to_base58))
+
+    assert_equal "built_wire_signer_mismatch", refused(sign(@built, @cosigner), token: token)
+  end
+
+  test "refuses a ticket whose facts name another server signer than the wire's" do
+    token = ticket("pause", @built, @facts.merge(fee_payer: Solana::Keypair.generate.to_base58))
+
+    assert_equal "wrong_accounts", refused(sign(@built, @cosigner), token: token)
+  end
+
+  test "refuses an extra instruction, even one every key signed" do
+    wire = forged do |tx|
+      tx.add_instruction(**built_instruction)
+      tx.add_instruction(program_id: Solana::Transaction::SYSTEM_PROGRAM_ID,
+                         accounts: [{ pubkey: @admin.public_key_bytes, is_signer: true, is_writable: true },
+                                    { pubkey: @cosigner.public_key_bytes, is_signer: false, is_writable: true }],
+                         data: [2].pack("L<") + [1_000_000].pack("Q<"))
+    end
+    assert_equal "unexpected_instruction", refused(wire)
+  end
+
+  test "refuses the same call on another program" do
+    wire = forged { |tx| tx.add_instruction(**built_instruction.merge(program_id: Solana::Keypair.generate.public_key_bytes)) }
+    assert_equal "unexpected_instruction", refused(wire)
+  end
+
+  test "refuses another instruction of the app's program: an unpause against a pause ticket" do
+    wire = forged do |tx|
+      tx.add_instruction(**built_instruction.merge(data: Solana::Transaction.anchor_discriminator("unpause")))
+    end
+    assert_equal "instruction_data_mismatch", refused(wire)
+  end
+
+  test "refuses a pause with another reason than the one built" do
+    wire = forged do |tx|
+      tx.add_instruction(**built_instruction.merge(
+        data: Solana::OperatorRelay.instruction_data("pause", "reason" => "something else")
+      ))
+    end
+    assert_equal "instruction_data_mismatch", refused(wire)
+  end
+
+  test "refuses the built instruction on another blockhash" do
+    wire = forged(blockhash: Solana::Keypair.generate.to_base58) { |tx| tx.add_instruction(**built_instruction) }
+    assert_equal "blockhash_mismatch", refused(wire)
+  end
+
+  test "refuses a ticket too old to send" do
+    signed = sign(@built, @cosigner)
+    travel_to Time.current + Solana::OperatorRelay::RELAY_WINDOW + 1.second do
+      assert_equal "ticket_stale", refused(signed)
+    end
+  end
+
+  test "refuses a ticket past its life, a tampered ticket and a blank one" do
+    signed = sign(@built, @cosigner)
+
+    assert_equal "ticket_invalid", refused(signed, token: @ticket.sub(/.\z/) { |c| c == "a" ? "b" : "a" })
+    assert_equal "ticket_invalid", refused(signed, token: "")
+    travel_to Time.current + Solana::OperatorRelay::STATUS_WINDOW + 1.second do
+      assert_equal "ticket_invalid", refused(signed)
+    end
+  end
+
+  test "refuses another operator's ticket" do
+    assert_equal "ticket_not_this_operator", refused(sign(@built, @cosigner), admin_id: ADMIN_ID + 1)
+    assert_equal "ticket_not_this_operator", refused(sign(@built, @cosigner), admin_id: nil)
+  end
+
+  test "refuses a ticket for an action the endpoint does not serve" do
+    assert_equal "ticket_wrong_action", refused(sign(@built, @cosigner), actions: %w[initialize])
+  end
+
+  test "a refusal's message never names the check that tripped" do
+    error = assert_raises(Solana::OperatorRelay::Refused) { relay(@built) }
+
+    assert_equal Solana::OperatorRelay::MESSAGES[:mismatch], error.message
+    assert_no_match(/signature_missing|slot/, error.message)
+  end
+
+  # ── a replay sends nothing ───────────────────────────────────────────────
+
+  test "a replay of a wire the chain already knows sends nothing and answers the chain's verdict" do
+    signed = sign(@built, @cosigner)
+    assert_equal :sent_unconfirmed, relay(signed).state
+
+    @client.status = RelayStubClient::CONFIRMED
+    assert_equal :confirmed, relay(signed).state
+    assert_equal 1, @client.sent.size, "the replay sent the wire again"
+
+    @client.status = RelayStubClient::FAILED
+    assert_equal :failed, relay(signed).state
+    assert_equal 1, @client.sent.size
+  end
+
+  # ── the simulation ───────────────────────────────────────────────────────
+
+  test "a program refusal in simulation is NOT SENT, with the program's own error" do
+    @client.simulation = { "err" => { "InstructionError" => [2, { "Custom" => 6046 }] }, "logs" => [] }
+    outcome = relay(sign(@built, @cosigner))
+
+    assert_equal :not_sent, outcome.state
+    assert_equal({ "InstructionError" => [2, { "Custom" => 6046 }] }, outcome.err)
+    assert_match(/InsufficientSigners/, outcome.detail)
+    assert_match(/6046/, outcome.detail)
+    assert_empty @client.sent
+  end
+
+  test "a simulation that cannot run does not stop the brake: the wire is sent under the node's preflight" do
+    @client.simulation = Solana::Client::RpcError.new("HTTP 429 from https://rpc.example/?api-key=SECRET")
+    signed = sign(@built, @cosigner)
+
+    assert_equal :sent_unconfirmed, relay(signed).state
+    assert_equal [signed], @client.sent
+  end
+
+  # ── what a send is known to have done ────────────────────────────────────
+
+  test "a send the node calls too old is SEND UNCLEAR, never NOT SENT" do
+    @client.send_answer = Solana::Client::RpcError.new("Transaction simulation failed: Blockhash not found")
+    outcome = relay(sign(@built, @cosigner))
+
+    assert_equal :send_unclear, outcome.state
+    assert_match(/blockhash is too old/, outcome.message)
+  end
+
+  test "a send that times out is SEND UNCLEAR, and no provider URL reaches the answer" do
+    @client.send_answer = Solana::Client::RpcError.new("Net::ReadTimeout from https://rpc.example/?api-key=SECRET-KEY-VALUE")
+    outcome = relay(sign(@built, @cosigner))
+
+    assert_equal :send_unclear, outcome.state
+    assert_no_match(/SECRET|rpc\.example/, outcome.as_json.to_json)
+  end
+
+  test "a send the node says is already processed is SENT, UNCONFIRMED" do
+    @client.send_answer = Solana::Client::RpcError.new("This transaction has already been processed")
+    assert_equal :sent_unconfirmed, relay(sign(@built, @cosigner)).state
+  end
+
+  # ── the status the page polls ────────────────────────────────────────────
+
+  def status
+    @service.status(token: @ticket, admin_id: ADMIN_ID)
+  end
+
+  test "status: confirmed, failed with the chain's error, unconfirmed, expired, unread" do
+    @client.status = RelayStubClient::CONFIRMED
+    assert_equal :confirmed, status.state
+
+    @client.status = RelayStubClient::FAILED
+    failed = status
+    assert_equal :failed, failed.state
+    assert_equal RelayStubClient::FAILED["err"], failed.err
+    assert_match(/program error 6001/, failed.detail)
+
+    @client.status = { "err" => nil, "confirmationStatus" => "processed" }
+    assert_equal :sent_unconfirmed, status.state
+
+    @client.status = nil
+    assert_equal :sent_unconfirmed, status.state, "absent inside the blockhash window is not a verdict"
+    travel_to Time.current + Solana::OperatorRelay::LAPSE + 1.second do
+      assert_equal :expired, status.state
+    end
+
+    @client.status = Solana::Client::RpcError.new("HTTP 503 from https://rpc.example/?api-key=SECRET-KEY-VALUE")
+    unread = status
+    assert_equal :status_unread, unread.state
+    assert_no_match(/SECRET|rpc\.example/, unread.as_json.to_json)
+  end
+
+  test "status names the built transaction, and reads only" do
+    assert_equal Solana::SignedRelay.built_signature(@built), status.signature
+    assert_empty @client.sent
+    assert_equal 0, @client.count(:simulate_transaction)
+  end
+
+  test "status refuses another operator's ticket" do
+    error = assert_raises(Solana::OperatorRelay::Refused) { @service.status(token: @ticket, admin_id: ADMIN_ID + 1) }
+    assert_equal "ticket_not_this_operator", error.reason
+  end
+
+  # ── no key ───────────────────────────────────────────────────────────────
+
+  test "the relay and the status run with no key on the box" do
+    signed = sign(@built, @cosigner)
+    refuse_key = ->(*) { raise "the relay loaded a signing key" }
+
+    Solana::Keypair.stub :admin, refuse_key do
+      assert_equal :sent_unconfirmed, relay(signed).state
+      assert_equal :sent_unconfirmed, status.state
+    end
+  end
+
+  test "the relay's source names no key and no signing call" do
+    source = File.read(Rails.root.join("app/services/solana/operator_relay.rb")).lines.reject { |line| line.strip.start_with?("#") }.join
+
+    assert_no_match(/Keypair\.(admin|from_|load)|\.sign\b|sign_message|cosign_wire|add_signer|SOLANA_ADMIN_KEY/, source)
+  end
+end

@@ -334,10 +334,7 @@
   </div>
 </div>
 
-<%# BROWSER-facing, so public_rpc_url — never the server RPC constant, which
-    carries the provider api-key on mainnet. See Solana::Config. %>
-<%# No #cosign-config here: this page's browser never talks to an RPC now.
-    The server broadcasts the cosigned wire over the credentialed endpoint
-    (Admin::PendingTransactionsController#broadcast). The vault_init and
-    vault_state pages still render their own — they have separate inline
-    flows that were not part of this fix. %>
+<%# No #cosign-config here, and none on any page: this page's browser never
+    talks to an RPC. The server broadcasts the cosigned wire over the
+    credentialed endpoint (Admin::PendingTransactionsController#broadcast).
+    The vault_init and vault_state pages followed (Solana::OperatorRelay). %>

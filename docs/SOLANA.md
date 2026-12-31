@@ -1193,13 +1193,12 @@ The per-season schedule above is authoritative for Turf Monster; update this doc
 
 ## RPC endpoints — server vs browser
 
-There are **two** RPC endpoints, and mixing them up publishes a paid-provider
-credential.
+There is **one** RPC endpoint, and it is the server's. No page is handed one.
 
 | | Constant / method | Env var | Who holds it |
 |---|---|---|---|
 | Server | `Solana::Config::RPC_URL` | `SOLANA_RPC_URL` | Rails, Sidekiq, rake. May carry an api-key. |
-| Browser | `Solana::Config.public_rpc_url` | `SOLANA_PUBLIC_RPC_URL` | Since 2026-12-31, only the two admin vault pages (see "The browser makes no RPC call" below). Must never carry a credential. |
+| Browser | none | none | Nobody. `Solana::Config.public_rpc_url` and `SOLANA_PUBLIC_RPC_URL` were deleted on 2026-12-31 (see "The browser makes no RPC call" below). A value left in an app's environment is read by nothing. |
 
 **The bug this split closes.** Six surfaces used to emit `RPC_URL` verbatim into
 the response body — `body[data-solana-rpc-url]` in `layouts/application` and
@@ -1229,30 +1228,14 @@ and `.error_message`: failed RPCs always log, and a key rotation drives a burst 
 failures, so that table was re-recording the OLD key at the moment of rotation.
 (Rows written before that fix still carry it — purging them is an ops task.)
 
-**Resolution order** (`Solana::Config.public_rpc_url`), each step checked
-against `credentialed_rpc_url?`:
-
-1. `SOLANA_PUBLIC_RPC_URL` — an endpoint provisioned *for* the browser.
-2. `SOLANA_RPC_URL`, when it carries no credential. This is what keeps dev,
-   test and QA byte-identical: their RPC_URL is the public devnet endpoint, so
-   the browser receives exactly what it received before the split.
-3. The cluster's canonical public endpoint (`PUBLIC_CLUSTER_RPC_URLS`).
-
-Step 1 is **checked, not trusted**: a credential pasted into
-`SOLANA_PUBLIC_RPC_URL` is dropped and logged (redacted), not served. The guard
-bites at the emission, which is why this is a predicate and not just a renamed
-variable.
-
-`credentialed_rpc_url?` is deliberately broad and fails closed — any query
-string (Helius `?api-key=`), any userinfo (`https://user:pass@…`), any opaque
-path segment ≥20 chars (Alchemy `/v2/<key>`, QuickNode `/<hash>/`), or an
-unparseable URL. A false positive costs a slower public endpoint and is fixed by
-setting `SOLANA_PUBLIC_RPC_URL`; a false negative publishes a key.
-
-**Operational note.** No player flow reads `SOLANA_PUBLIC_RPC_URL` any more, so
-it does not need to be set for them. An earlier version of this note called
-leaving it unset on mainnet "safe but slow". It was not slow, it was broken:
-see the next section.
+**There was a browser endpoint, and it is gone.** From
+redact-helius-key-from-browser until 2026-12-31 a resolver
+(`Solana::Config.public_rpc_url`) chose an endpoint safe to render: an explicit
+`SOLANA_PUBLIC_RPC_URL`, else `SOLANA_RPC_URL` when it carried no credential,
+else the cluster's public endpoint. On mainnet that last step was the live one,
+and the public endpoint refuses every browser, so each flow built on it was
+broken (next section). `PUBLIC_CLUSTER_RPC_URLS` stays: the server uses it
+(`Solana::QaSignerRotation`).
 
 ### The browser makes no RPC call (2026-12-31)
 
@@ -1336,19 +1319,117 @@ retries; neither new path rewinds a row or sends a second wire.
 `wallet_relay_status/user` (60 a minute), and `Solana::RelayThrottle` per
 wallet address inside each action (6 a minute to relay, 60 a minute to read).
 
-**Still broadcasting from the browser:** `/admin/vault_state` (pause and
-unpause) and `/admin/vault_init`. They take `@rpc_url` and call
-`sendRawTransaction` from the operator's browser, so on mainnet they meet the
-same 403 unless `SOLANA_PUBLIC_RPC_URL` names an endpoint that accepts a
-browser. They are the only files `test/integration/no_browser_rpc_guard_test.rb`
-allows to name an endpoint, and that list may only shrink.
+**Still broadcasting from the browser: nothing.** `/admin/vault_state` (pause
+and unpause) and `/admin/vault_init` were the last two; see "The operator's
+vault actions" below.
 
-**Guards.** `test/integration/no_browser_rpc_guard_test.rb` (source scan,
-rendered pages with a keyed server URL, the rename endpoints' answers), and
-three Playwright files that answer 403 to any browser JSON-RPC request and
-assert none was made: `e2e/rpc_url_public.spec.js`,
+**Guards.** `test/integration/no_browser_rpc_guard_test.rb` (source scan with
+NO exception, nothing in `app/`, `lib/` or `config/` reads the deleted
+resolver, rendered pages with a keyed server URL, the rename endpoints'
+answers), and four Playwright files that answer 403 to any browser JSON-RPC
+request and assert none was made: `e2e/rpc_url_public.spec.js`,
 `e2e/username_rename_callback_registration.spec.js`,
-`e2e/offramp_house_pays_fee.spec.js`.
+`e2e/offramp_house_pays_fee.spec.js`,
+`e2e/admin_vault_server_broadcast.spec.js`.
+
+### The operator's vault actions: pause, unpause, initialize (2026-12-31)
+
+**Who signs a pause on mainnet.** Not the Squad. `pause` is an instruction of
+the turf-vault program gated by the VaultState signer set: the fee payer and
+one more seated signer, both signing the transaction (`unpause` needs three
+since v0.26). In the app the fee payer is the server key (`SOLANA_ADMIN_KEY`,
+`4S39…` on mainnet, `solana.turf.server`), which signs at build as it always
+has, and the second signature is the operator's own Phantom wallet, one of
+`MULTISIG_SIGNERS`. The Squad holds the program's upgrade authority and the
+treasury; it is not a VaultState signer and has no pause.
+
+**The page is the mainnet procedure.** `/admin/vault_state` is the only pause
+path in this repository. There is no rake task, no job and no platform cosign
+for it ("Pause, lock and conclusion ... have no platform path in the app",
+above).
+
+**The defect.** The page sent the signed transaction from the operator's
+browser, on the endpoint the deleted resolver chose. On mainnet that was
+`https://api.mainnet-beta.solana.com`, which answers 403 to any request with an
+`Origin`. So the operator signed in Phantom, `sendRawTransaction` failed, and
+the vault stayed open. The same was true of unpause and of vault init.
+
+**Now.** Phantom signs exactly as before. The server sends.
+
+| Step | Where | What |
+|---|---|---|
+| Build | `POST /admin/vault_state/pause`, `/unpause`, `/admin/vault_init/build` | Unchanged, plus `relay_ticket`: the built wire and the facts it was built from (cosigner, reason, extras, signers, threshold, treasury authority), the admin's id and the time, sealed with `ActiveSupport::MessageVerifier`. No database row and no cache: the brake does not depend on either. |
+| Sign | the operator's Phantom | Unchanged. The server never holds this key. |
+| Send | `POST /admin/vault_state/relay`, `/admin/vault_init/relay` | `Solana::OperatorRelay#relay!` validates, simulates, sends through `Solana::Config.client`. |
+| Read | `POST .../relay_status` | `Solana::OperatorRelay#status`. The page reads it every 2 seconds until a final state. |
+| Record | `POST .../confirm` | Unchanged: `Solana::TxVerifier` reads the transaction and the audit log is written. |
+
+**What the server checks before it sends** (`Solana::OperatorRelay`, on top of
+`Solana::SignedRelay#verify!`), each a refusal with nothing sent:
+
+- the ticket is this server's, unaltered, built by this admin, for an action
+  this page serves, and under 5 minutes old (30 minutes to read a status);
+- the signed wire is the built one: same fee payer, same blockhash, the same
+  instructions in the same order (program, ordered accounts, data). A wallet
+  may add Lighthouse assertions only, and ComputeBudget is read and capped
+  (`Solana::Cosign::Expectation`);
+- outside ComputeBudget and Lighthouse there is exactly one instruction, of
+  this app's program, with the data the server derives again from the
+  ticket's facts (not from the wire);
+- the leading accounts are the fee payer, the named wallet and the VaultState
+  PDA, and the signers are exactly the fee payer and the named wallets;
+- every signature slot is filled and each verifies against the message;
+- the chain does not already know the signature (a replay answers with the
+  chain's own state and sends nothing).
+
+Then it simulates. A program refusal in simulation is `not_sent` with the
+program's error named. A simulation that could not run does NOT stop the send:
+the node's own preflight still runs, and a brake that will not send because a
+read failed is worse than one that does.
+
+**No key, no new signing path.** `Solana::OperatorRelay` and
+`Solana::SignedRelay` hold no key and call no signer
+(`test/services/solana/operator_relay_test.rb` holds that with a source scan
+and with a relay run while every key loader raises).
+
+**States, as the operator sees them** (`admin/shared/_operator_relay_panel`):
+
+| State | Meaning | The page |
+|---|---|---|
+| `not_sent` | Refused, or the program refused it in simulation. Nothing left the server. | Final. Button back. |
+| `sent_unconfirmed` | The node took it; the chain has not confirmed. | Keeps reading. After 30 seconds says so and gives the button back. |
+| `send_unclear` | The node gave no clean answer, or this app did not answer the page. | Keeps reading the chain by the signature. |
+| `confirmed` | On chain, no error. | Verifies on the server, reloads. |
+| `failed` | Landed, and the program returned an error (named, with its code). | Final. Button back. |
+| `expired` | Not found after the blockhash window. It can no longer land. | Final. Button back. |
+| `status_unread` | The RPC provider did not answer the read. Says nothing about the transaction. | Keeps reading. |
+
+After 6 minutes with no final state the page stops reading and says so. No
+state is a spinner.
+
+**Throttles.** Rack::Attack `operator_relay/user` (10 a minute) and
+`operator_relay_status/user` (60 a minute), and `Solana::RelayThrottle` per
+admin inside each action at the same limits. Authorization is each
+controller's own `require_admin`.
+
+**CSP.** The two pages enforce `connect-src 'self'` plus LogRocket's hosts, in
+every environment (`Admin::OperatorRelayActions`). The app-wide policy still
+says `connect-src 'self' https: wss:`: narrowing it for every page needs the
+list of hosts the payment and wallet SDKs call, measured in production
+reports, and is not done.
+
+**Tests.** `test/services/solana/operator_relay_test.rb`,
+`test/controllers/admin/operator_relay_endpoints_test.rb`,
+`e2e/admin_vault_server_broadcast.spec.js` (the three actions in a browser, on
+a staged chain: `TestController#stage_operator_chain`).
+
+**The Phantom cash-out retry.** `prepare_send` used to refuse every row in
+`sending`, so after a failed or expired send the page's "start the cash-out
+again" answered 422 and `#cosign`'s re-arm could not be reached. It now builds
+again for a `sending` row only when `CdpRampTransaction#send_verdict` on the
+recorded signature is `:failed` or `:never_landed`; it writes nothing.
+`#cosign` still reads the chain again and is the only place a row is rewound,
+so a second transfer is never signed while the first could still land.
 
 **Proof of reserves reads on the server.** Measured 2026-12-30:
 `api.mainnet-beta.solana.com` answers 403 to any request that carries an
@@ -1381,17 +1462,10 @@ through `Solana::ReserveReader`:
 - Failures log `[proof-of-reserves] read failed` with the provider URL
   redacted, and one `ErrorLog` per 10 minutes.
 
-**Not checked:** that the browser endpoint names the same *cluster* as
-`SOLANA_RPC_URL`. Verifying that needs a genesis-hash round trip, which belongs
-to the OPSEC-039 initializer (`config/initializers/solana_network_alignment.rb`)
-and not to a render path. The defaults are network-keyed so omission cannot
-cross clusters; an explicit `SOLANA_PUBLIC_RPC_URL` can, so set it per app.
-
-Guards: `test/services/solana/public_rpc_url_test.rb` (the primitive) and
-`test/integration/rpc_credential_not_in_browser_test.rb` (every browser surface,
-plus a standing ban on any `.erb` or `app/javascript` file naming the server
-constant at all), and `test/integration/no_browser_rpc_guard_test.rb` (no page
-is handed any RPC URL).
+Guards: `test/integration/rpc_credential_not_in_browser_test.rb` (every browser
+surface, plus a standing ban on any `.erb` or `app/javascript` file naming the
+server constant at all) and `test/integration/no_browser_rpc_guard_test.rb` (no
+page is handed any RPC URL, with no exception).
 
 ## RPC wait bounds
 

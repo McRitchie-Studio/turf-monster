@@ -65,13 +65,13 @@ The `if needed` branch in the user's mental model maps to three distinct chain-i
 
 Surfaced from the admin Link Hub as **"Vault Init"** when the vault is uninitialized, and from the Vault State page when an operator needs the direct init path:
 
-- Visibility check: `Admin::VaultInitController.vault_uninitialized?` (`app/controllers/admin/vault_init_controller.rb:124-130`) — it calls `Solana::Vault#read_vault_state` (`app/services/solana/vault.rb:878-965`) and caches the boolean. `Admin::VaultInitController#confirm` busts that cache on success (`app/controllers/admin/vault_init_controller.rb:104`).
+- Visibility check: `Admin::VaultInitController.vault_uninitialized?` (`app/controllers/admin/vault_init_controller.rb:134-140`) — it calls `Solana::Vault#read_vault_state` (`app/services/solana/vault.rb:878-965`) and caches the boolean. `Admin::VaultInitController#confirm` busts that cache on success (`app/controllers/admin/vault_init_controller.rb:114`).
 - Both entry points link to `admin_vault_init_path` — the Link Hub tile (`app/views/admin/hub.html.erb:71`) and the Vault State fallback link (`app/views/admin/vault_state/show.html.erb:19`).
 - Routes: `config/routes.rb:600-602` — `vault_init#show`, `vault_init#build`, `vault_init#confirm`.
 - Flow:
-  1. `Admin::VaultInitController#build` (`app/controllers/admin/vault_init_controller.rb:64-86`) refuses an already-initialized vault (`:66`), runs `Admin::VaultInitController#validate_init_params!` (`:138-159` — three distinct signers `:149`, threshold 1-3 `:150`, creator must be one of the signers `:151` and must equal `INIT_AUTHORITY` on mainnet `:156-157`), then calls `Solana::Vault#build_initialize_vault` (`app/services/solana/vault.rb:779-810`). The bot fee-pays; the creator slot is left for Phantom.
-  2. Phantom cosigns + broadcasts client-side. This is the one flow in this document where the browser still broadcasts.
-  3. `Admin::VaultInitController#confirm` (`app/controllers/admin/vault_init_controller.rb:88-112`) verifies the TX with `Solana::TxVerifier.verify!` (`:97`) against the `initialize` discriminator, the vault PDA as writable, and the creator as signer, then deletes the cache key (`:104`).
+  1. `Admin::VaultInitController#build` (`app/controllers/admin/vault_init_controller.rb:67-92`) refuses an already-initialized vault (`:69`), runs `Admin::VaultInitController#validate_init_params!` (`:148-169` — three distinct signers `:159`, threshold 1-3 `:160`, creator must be one of the signers `:161` and must equal `INIT_AUTHORITY` on mainnet `:165-166`), then calls `Solana::Vault#build_initialize_vault` (`app/services/solana/vault.rb:779-810`). The bot fee-pays; the creator slot is left for Phantom.
+  2. Phantom cosigns; the SERVER broadcasts (`Solana::OperatorRelay`, `POST /admin/vault_init/relay`) and the page reads `relay_status`. No flow in this document broadcasts from the browser (`docs/SOLANA.md`, "The operator's vault actions").
+  3. `Admin::VaultInitController#confirm` (`app/controllers/admin/vault_init_controller.rb:94-122`) verifies the TX with `Solana::TxVerifier.verify!` (`:106`) against the `initialize` discriminator, the vault PDA as writable, and the creator as signer; given the build's ticket it also requires the build's own signature and the whole instruction data (signers, threshold, treasury authority). Then it deletes the cache key (`:114`).
 - **Today's reality:** live devnet/mainnet program identity is canonical in `/Users/alex/projects/turf-vault/docs/CURRENT_DEPLOYMENT.md`. The admin will not see Vault Init on an already-initialized program; this branch only fires the first time the app points at a fresh program ID.
 
 #### 2b. Per-season seed-schedule init (rare — once per Season)
@@ -163,7 +163,7 @@ Two-stage hold-to-confirm followed by the Phantom direct-entry signing flow:
   - `Contest` PDA at `[b"contest", sha256(slug)]` — `Solana::Vault#contest_pda` (`:451-454`); **init** via the `create_contest` IX in step 3
   - `ContestEntry` PDA at `[b"entry", contest_pda, wallet, entry_num_le]` — `Solana::Vault#entry_pda` (`:456-461`); **init** via the `enter_contest` IX in step 4
   - SPL token transfers: creator ATA → per-contest prize-pool ATA for the prize pool (step 3); user ATA → per-currency operator-revenue ATA for the entry fee (step 4)
-- **External:** Solana RPC. Every `build_*` re-derives its PDAs, and both money paths broadcast SERVER-side after the admin cosign — `Solana::Vault#cosign_and_broadcast_create_contest` (`app/services/solana/vault.rb:3981-3986`) and `#cosign_and_broadcast_entry` (`:3808-3813`). Only the 2a vault init still broadcasts from the browser.
+- **External:** Solana RPC. Every `build_*` re-derives its PDAs, and both money paths broadcast SERVER-side after the admin cosign — `Solana::Vault#cosign_and_broadcast_create_contest` (`app/services/solana/vault.rb:3981-3986`) and `#cosign_and_broadcast_entry` (`:3808-3813`). The 2a vault init broadcasts server-side too, through `Solana::OperatorRelay`.
 
 ## Failure modes
 

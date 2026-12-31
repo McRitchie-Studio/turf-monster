@@ -32,10 +32,15 @@ require "support/reserve_fixtures"
 #
 # HOW THIS TEST WORKS. The real secret is never written down anywhere. The
 # suite substitutes a provider-SHAPED but entirely fake endpoint for
-# Solana::Config::RPC_URL, then asserts on a REDACTION PREDICATE
-# (`Solana::Config.credentialed_rpc_url?`) rather than on the literal — the
-# invariant is "nothing credentialed reaches the DOM", which has to hold for a
-# key nobody typed into this file. SENTINEL_ABSENT is the belt to that braces.
+# Solana::Config::RPC_URL and asserts that neither it nor ANY RPC URL reaches
+# the response.
+#
+# NO SURFACE EMITS AN ENDPOINT ANY MORE (turf-admin-pause-server-broadcast).
+# These tests used to demand a non-blank, credential-free URL on each surface,
+# because the page's own transaction flow needed one. The last two such pages
+# (admin vault state and vault init) now hand the signed wire to the server,
+# so the resolver that chose that URL (`Solana::Config.public_rpc_url`) and its
+# predicate are deleted. A URL that is never emitted cannot carry a credential.
 class RpcCredentialNotInBrowserTest < ActionDispatch::IntegrationTest
   # Deliberately fake. Its only job is to be conspicuous if it escapes.
   SENTINEL  = "TEST-SENTINEL-NOT-A-REAL-KEY-0000".freeze
@@ -53,21 +58,6 @@ class RpcCredentialNotInBrowserTest < ActionDispatch::IntegrationTest
   ensure
     Solana::Config.send(:remove_const, :RPC_URL)
     Solana::Config.const_set(:RPC_URL, previous)
-  end
-
-  # One assertion shared by every surface.
-  #   1. the fake credential is nowhere in the response, and
-  #   2. the value the page DID hand the browser is non-blank (the client RPC
-  #      path still works) and passes the redaction predicate.
-  # (2) is what keeps this honest: deleting the attribute entirely would
-  # satisfy (1) while breaking every client-side transaction.
-  def assert_browser_rpc_clean(emitted, body, surface)
-    assert_no_match(/#{Regexp.escape(SENTINEL)}/, body,
-      "#{surface}: the server's api-keyed RPC URL reached the browser response body")
-    assert emitted.present?,
-      "#{surface}: emitted NO RPC URL — the client RPC path needs one (see acceptance criterion 2)"
-    refute Solana::Config.credentialed_rpc_url?(emitted),
-      "#{surface}: emitted a credential-bearing RPC URL (#{Solana::Config.redact_rpc_url(emitted)})"
   end
 
   def body_data_solana_rpc_url(body)
@@ -114,15 +104,16 @@ class RpcCredentialNotInBrowserTest < ActionDispatch::IntegrationTest
 
     assert_empty offenders.map { |path| Pathname.new(path).relative_path_from(root).to_s },
       "these browser-facing files name Solana::Config::RPC_URL — the SERVER endpoint, " \
-      "which carries the provider api-key on mainnet. Use Solana::Config.public_rpc_url."
+      "which carries the provider api-key on mainnet. No page is handed an RPC endpoint: " \
+      "relay through the server (Solana::SignedRelay, Solana::OperatorRelay)."
   end
 
   # --- the application layout: EVERY page, logged in or out ---
 
   # THE LAYOUT HANDS THE BROWSER NO RPC URL AT ALL, since
   # turf-wallet-flows-server-broadcast. This test used to demand a non-blank,
-  # non-credentialed value here, on the reasoning in assert_browser_rpc_clean:
-  # the client transaction flows needed one. They no longer exist. The value it
+  # non-credentialed value here, because the client transaction flows needed
+  # one. They no longer exist. The value it
   # demanded was, on mainnet, the public cluster endpoint, which answers 403 to
   # a browser, so every flow that used it failed. The server broadcasts and
   # confirms now (Solana::SignedRelay), and a URL that is never emitted cannot
@@ -182,7 +173,7 @@ class RpcCredentialNotInBrowserTest < ActionDispatch::IntegrationTest
   # --- the three admin cosign surfaces ---
 
   # This surface no longer hands the browser an RPC URL AT ALL, and that is a
-  # deliberate strengthening rather than a way around assert_browser_rpc_clean.
+  # deliberate strengthening rather than a way around the old non-blank demand.
   #
   # Read clause (2) of that helper first: it refuses a surface that emits
   # nothing, because "deleting the attribute entirely would satisfy (1) while
@@ -219,27 +210,46 @@ class RpcCredentialNotInBrowserTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "the admin vault-state cosign config carries no credential" do
+  # THE LAST TWO BROWSER BROADCASTERS, until turf-admin-pause-server-broadcast.
+  # Both pages took `@rpc_url` into #cosign-config and sent from the operator's
+  # browser. The server sends now (Solana::OperatorRelay), so they are held to
+  # the same rule as every other surface: no endpoint, and no element for one.
+  def assert_admin_page_hands_over_no_rpc(surface)
+    assert_response :success
+    assert_no_match(/#{Regexp.escape(SENTINEL)}/, response.body,
+      "#{surface}: the server's api-keyed RPC URL reached the browser response body")
+    assert_nil cosign_config_rpc_url(response.body), "#{surface}: an RPC URL is back in the page"
+    assert_no_match(/id="cosign-config"|data-rpc-url|api\.(?:mainnet-beta|devnet|testnet)\.solana\.com/, response.body,
+      "#{surface}: the page names an RPC endpoint; the server owns this broadcast now")
+  end
+
+  test "the admin vault-state page hands the browser no RPC URL at all" do
     log_in_as(users(:alex))
     with_keyed_rpc_url do
-      Solana::Vault.stub :new, fake_vault_with_state do
-        get admin_vault_state_path
+      [false, true].each do |paused|
+        vault = fake_vault_with_state
+        state = vault.read_vault_state.merge(paused: paused)
+        vault.define_singleton_method(:read_vault_state) { |**| state }
+        Solana::Vault.stub :new, vault do
+          get admin_vault_state_path
+        end
+        assert_admin_page_hands_over_no_rpc("admin/vault_state (paused: #{paused})")
+        assert_match(/id="operator-relay-panel"/, response.body, "the send-state panel is missing")
       end
-      assert_response :success
-      assert_browser_rpc_clean(cosign_config_rpc_url(response.body), response.body,
-                               "admin/vault_state #cosign-config")
     end
   end
 
-  test "the admin vault-init cosign config carries no credential" do
+  test "the admin vault-init page hands the browser no RPC URL at all" do
     log_in_as(users(:alex))
     with_keyed_rpc_url do
-      Solana::Vault.stub :new, fake_vault_with_state do
-        get admin_vault_init_path
+      uninitialized = FakeVault.new
+      uninitialized.define_singleton_method(:read_vault_state) { |**| nil }
+      [fake_vault_with_state, uninitialized].each do |vault|
+        Solana::Vault.stub :new, vault do
+          get admin_vault_init_path
+        end
+        assert_admin_page_hands_over_no_rpc("admin/vault_init")
       end
-      assert_response :success
-      assert_browser_rpc_clean(cosign_config_rpc_url(response.body), response.body,
-                               "admin/vault_init #cosign-config")
     end
   end
 end

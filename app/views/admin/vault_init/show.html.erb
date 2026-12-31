@@ -57,7 +57,7 @@
       <p class="text-secondary text-sm mb-4">
         The vault is uninitialized. Initialization can only be done by INIT_AUTHORITY's
         Phantom wallet — the server bot key cannot sign this TX. The bot will fee-pay
-        and partially sign; Phantom then cosigns and submits.
+        and partially sign; Phantom then cosigns and the server sends.
       </p>
 
       <%# THE FIELDS CARRIED NO STYLING AT ALL, AND THAT WAS INVISIBLE.
@@ -124,18 +124,17 @@
     </div>
   <% end %>
 
+  <%= render "admin/shared/operator_relay_panel" %>
+
   <div class="json-debug mt-8">
     <pre><%= JSON.pretty_generate(@vault || { status: "uninitialized", init_authority: @init_authority }) %></pre>
   </div>
 </div>
 
-<div id="cosign-config" data-rpc-url="<%= @rpc_url %>" style="display:none;"></div>
-
 <% unless @vault %>
 <script nonce="<%= content_security_policy_nonce %>">
 (function() {
   var csrfToken = document.querySelector('meta[name="csrf-token"]')?.content;
-  var rpcUrl = document.getElementById('cosign-config').dataset.rpcUrl;
 
   function setStatus(msg, isError) {
     var el = document.getElementById('vault-init-status');
@@ -207,7 +206,7 @@
       }
 
       // Phantom doesn't expose the user's selected cluster via its API, and
-      // signing succeeds regardless of cluster — the TX targets our RPC. If
+      // signing succeeds regardless of cluster — the server sends the TX. If
       // Phantom is showing a different network in its UI, the user could
       // think they're authorizing devnet when this page targets mainnet.
       setStatus('Awaiting Phantom signature…');
@@ -218,13 +217,32 @@
       }
       var signed = await provider.signTransaction(tx);
 
-      setStatus('Submitting to Solana…');
-      var connection = new solanaWeb3.Connection(rpcUrl);
-      var signature = await connection.sendRawTransaction(signed.serialize());
-      await Promise.race([
-        connection.confirmTransaction(signature, 'confirmed'),
-        new Promise(function(_, rej) { setTimeout(function() { rej(new Error('Confirmation timed out after 60s')); }, 60000); })
-      ]);
+      // THE SERVER SENDS. This page makes no Solana RPC call: it hands the
+      // signed wire and the build's ticket to /admin/vault_init/relay, and
+      // reads /admin/vault_init/relay_status until the server names a final
+      // state. Every answer is painted into the panel as it arrives.
+      setStatus('Sending through the server…');
+      var signedB64 = btoa(String.fromCharCode.apply(null, signed.serialize()));
+      var relayPanel = document.getElementById('operator-relay-panel');
+      var relayed = await window.operatorRelay.sendAndWatch({
+        relayUrl: '/admin/vault_init/relay',
+        statusUrl: '/admin/vault_init/relay_status',
+        ticket: buildData.relay_ticket,
+        signedTx: signedB64,
+        csrfToken: csrfToken,
+        onState: function(answer, extra) {
+          window.operatorRelay.render(relayPanel, answer, extra);
+          var waiting = answer.state === 'sent_unconfirmed' || answer.state === 'confirmed';
+          setStatus(answer.message, !waiting || !!extra.overdueSeconds);
+          if (extra.overdueSeconds || extra.stopped) disableBtn(false);
+        }
+      });
+      if (relayed.state !== 'confirmed') {
+        // The panel and the status line already say exactly what happened.
+        disableBtn(false);
+        return;
+      }
+      var signature = relayed.tx_signature;
 
       setStatus('Verifying on server…');
       var confirmResp = await fetch('/admin/vault_init/confirm', {
@@ -232,11 +250,15 @@
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
         body: JSON.stringify({
           creator_pubkey: payload.creator_pubkey,
-          tx_signature: signature
+          tx_signature: signature,
+          relay_ticket: buildData.relay_ticket
         })
       });
       var confirmData = await confirmResp.json();
-      if (!confirmResp.ok) throw new Error(confirmData.error || 'Verification failed');
+      if (!confirmResp.ok) {
+        throw new Error('The transaction is CONFIRMED on chain, but the server could not verify it (' +
+                        (confirmData.error || 'verification failed') + '). Reload to read the vault itself.');
+      }
 
       setStatus('Vault initialized — reloading…');
       setTimeout(function() { window.location.reload(); }, 800);

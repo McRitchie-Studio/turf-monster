@@ -295,7 +295,7 @@ legitimately walk through by calling `expectSwitchesTo` on the wallet store
 `Alpine.store('wallet')`. That keeps the blocking card from opening
 over a half-collected treasury transaction. Three sites declare a suppression:
 `app/javascript/cosign.js:280`,
-`app/views/admin/vault_state/show.html.erb:328`, and the signer console's
+`app/views/admin/vault_state/show.html.erb:327`, and the signer console's
 Stimulus controller (`app/javascript/controllers/signer_console_controller.js`,
 through `window.tmWalletSwitches`, the non-Alpine door `solana_stores.js` opens on
 the same store). `cosignTransaction` is a global, so any page may wire a button to

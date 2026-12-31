@@ -11,16 +11,20 @@ module Admin
   # or attack is detected. Don't gate it behind the PendingTransaction
   # queue; the cosigner needs to be present and ready, not async.
   class VaultStateController < ApplicationController
+    include OperatorRelayActions
+
     before_action :require_admin
+
+    # What #relay and #relay_status (OperatorRelayActions) serve on this page.
+    RELAY_ACTIONS = %w[pause unpause].freeze
 
     # Default cosigner shown in the form. Configurable via env in case another
     # of the operator's wallets is the one on hand. Matches the existing
     # Treasury cosign default (Solana::Config::MULTISIG_COSIGNER = Mr. McRitchie).
     def show
       @vault          = Solana::Vault.new.read_vault_state
-      # BROWSER-facing (rendered into #cosign-config for web3.js), so the
-      # public endpoint — RPC_URL carries the provider api-key on mainnet.
-      @rpc_url        = Solana::Config.public_rpc_url
+      # No RPC endpoint goes to this page: the operator's wallet signs in the
+      # browser and the server sends (#relay, Solana::OperatorRelay).
       @network        = Solana::Config::NETWORK
       @default_cosigner = Solana::Config::MULTISIG_COSIGNER
       @multisig_signers = Solana::Config::MULTISIG_SIGNERS
@@ -32,7 +36,8 @@ module Admin
 
     # Build a partially-signed `pause` TX. Validates the cosigner is a
     # known multisig signer + a reason is supplied (reason is logged
-    # on-chain for incident triage).
+    # on-chain for incident triage). Answers with the wire and the relay
+    # ticket the page hands back to #relay with the signed wire.
     def pause
       rescue_and_log do
         vault = Solana::Vault.new
@@ -47,7 +52,8 @@ module Admin
         raise "Reason must be ≤ 64 bytes" if reason.bytesize > 64
 
         result = vault.build_pause_vault(cosigner_pubkey: cosigner, reason: reason)
-        render json: result.merge(cosigner_pubkey: cosigner, instruction: "pause")
+        ticket = operator_relay_ticket("pause", result[:serialized_tx], { cosigner: cosigner, reason: reason })
+        render json: result.merge(cosigner_pubkey: cosigner, instruction: "pause", relay_ticket: ticket)
       end
     rescue StandardError => e
       render json: { error: e.message }, status: :unprocessable_entity
@@ -74,15 +80,16 @@ module Admin
         extras = plan.validate_extras!(params[:extra_cosigners], primary: cosigner)
 
         result = vault.build_unpause_vault(cosigner_pubkey: cosigner, extra_cosigners: extras)
+        ticket = operator_relay_ticket("unpause", result[:serialized_tx], { cosigner: cosigner, extras: extras })
         render json: result.merge(cosigner_pubkey: cosigner, instruction: "unpause",
                                   required_signatures: plan.required_signatures,
-                                  extra_cosigners: extras)
+                                  extra_cosigners: extras, relay_ticket: ticket)
       end
     rescue StandardError => e
       render json: { error: e.message }, status: :unprocessable_entity
     end
 
-    # Verify the on-chain TX after Phantom submits. Asserts:
+    # Verify the on-chain TX once #relay_status reports it confirmed. Asserts:
     #   - instruction matches what the client claims (pause or unpause)
     #   - cosigner is in the vault signer set AND present as a signer
     #   - the COUNT of extra cosigners matches what the action reserves
@@ -116,11 +123,15 @@ module Admin
 
         vault_pda_b58 = Solana::Keypair.encode_base58(Solana::Vault.new.vault_state_pda.first)
 
+        pin = operator_relay_pin(instruction, tx_sig)
+        raise "cosigner_pubkey is not the built transaction's" if pin && pin[:facts]["cosigner"] != cosigner
+
         Solana::TxVerifier.verify!(
           signature: tx_sig,
           instruction_name: instruction,
           signer_pubkey: cosigner,
-          writable_pubkey: vault_pda_b58
+          writable_pubkey: vault_pda_b58,
+          **(pin ? { instruction_data: pin[:instruction_data] } : {})
         )
 
         # Every extra cosigner must be in a SIGNER SLOT of what landed, not

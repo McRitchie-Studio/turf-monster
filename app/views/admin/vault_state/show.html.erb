@@ -180,6 +180,8 @@
       </div>
     <% end %>
 
+    <%= render "admin/shared/operator_relay_panel" %>
+
     <details class="card p-4 mb-6">
       <summary class="cursor-pointer text-sm font-medium text-secondary">Vault details</summary>
       <dl class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm mt-3">
@@ -218,13 +220,10 @@
   </div>
 </div>
 
-<div id="cosign-config" data-rpc-url="<%= @rpc_url %>" style="display:none;"></div>
-
 <% if @vault %>
 <script nonce="<%= content_security_policy_nonce %>">
 (function() {
   var csrfToken = document.querySelector('meta[name="csrf-token"]')?.content;
-  var rpcUrl = document.getElementById('cosign-config').dataset.rpcUrl;
   var pageNetwork = <%= @network.to_json.html_safe %>;
 
   function setStatus(msg, isError) {
@@ -342,14 +341,34 @@
         }
       );
 
-      setStatus('Submitting to Solana…');
-      var connection = new solanaWeb3.Connection(rpcUrl);
-      var signedWire = Uint8Array.from(atob(signedB64), function(c) { return c.charCodeAt(0); });
-      var signature = await connection.sendRawTransaction(signedWire);
-      await Promise.race([
-        connection.confirmTransaction(signature, 'confirmed'),
-        new Promise(function(_, rej) { setTimeout(function() { rej(new Error('Confirmation timed out after 60s')); }, 60000); })
-      ]);
+      // THE SERVER SENDS. This page makes no Solana RPC call: it hands the
+      // signed wire and the build's ticket to /admin/vault_state/relay, and
+      // reads /admin/vault_state/relay_status until the server names a final
+      // state. Every answer is painted into the panel as it arrives, so a
+      // refusal, a failed send and a slow confirmation each say what they are.
+      setStatus('Sending through the server…');
+      var relayPanel = document.getElementById('operator-relay-panel');
+      var relayed = await window.operatorRelay.sendAndWatch({
+        relayUrl: '/admin/vault_state/relay',
+        statusUrl: '/admin/vault_state/relay_status',
+        ticket: buildData.relay_ticket,
+        signedTx: signedB64,
+        csrfToken: csrfToken,
+        onState: function(answer, extra) {
+          window.operatorRelay.render(relayPanel, answer, extra);
+          var waiting = answer.state === 'sent_unconfirmed' || answer.state === 'confirmed';
+          setStatus(answer.message, !waiting || !!extra.overdueSeconds);
+          // An overdue transaction no longer holds the button: a fresh build
+          // is the operator's to make, and the panel says what it risks.
+          if (extra.overdueSeconds || extra.stopped) disableBtn(false);
+        }
+      });
+      if (relayed.state !== 'confirmed') {
+        // The panel and the status line already say exactly what happened.
+        disableBtn(false);
+        return;
+      }
+      var signature = relayed.tx_signature;
 
       setStatus('Verifying on server…');
       var confirmResp = await fetch('/admin/vault_state/confirm', {
@@ -359,11 +378,15 @@
           cosigner_pubkey: payload.cosigner_pubkey,
           extra_cosigners: buildData.extra_cosigners || [],
           tx_signature: signature,
-          instruction: instruction
+          instruction: instruction,
+          relay_ticket: buildData.relay_ticket
         })
       });
       var confirmData = await confirmResp.json();
-      if (!confirmResp.ok) throw new Error(confirmData.error || 'Verification failed');
+      if (!confirmResp.ok) {
+        throw new Error('The transaction is CONFIRMED on chain, but the server could not verify it (' +
+                        (confirmData.error || 'verification failed') + '). Reload to read the vault itself.');
+      }
 
       setStatus('Vault ' + (instruction === 'pause' ? 'paused' : 'unpaused') + ' — reloading…');
       setTimeout(function() { window.location.reload(); }, 800);

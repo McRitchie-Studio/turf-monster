@@ -3,9 +3,15 @@ module Admin
   # gated to `INIT_AUTHORITY` on mainnet builds — a Phantom keypair the
   # server intentionally does not hold. This controller builds a partially-
   # signed TX (admin bot pays fees), hands it to the browser for Phantom to
-  # cosign, then verifies the resulting on-chain TX.
+  # cosign, sends the signed wire itself (#relay, Solana::OperatorRelay; the
+  # browser makes no Solana RPC call), then verifies the resulting on-chain TX.
   class VaultInitController < ApplicationController
+    include OperatorRelayActions
+
     before_action :require_admin
+
+    # What #relay and #relay_status (OperatorRelayActions) serve on this page.
+    RELAY_ACTIONS = %w[initialize].freeze
 
     # Delegate to Solana::Config so the hardcoded values live in exactly one
     # place. INIT_AUTHORITY mirrors `state.rs::INIT_AUTHORITY`; the signer
@@ -55,9 +61,6 @@ module Admin
       @default_signers = DEFAULT_SIGNERS
       @default_threshold = DEFAULT_THRESHOLD
       @default_treasury_authority = self.class.default_treasury_authority
-      # BROWSER-facing (rendered into #cosign-config for web3.js), so the
-      # public endpoint — RPC_URL carries the provider api-key on mainnet.
-      @rpc_url = Solana::Config.public_rpc_url
       @network = Solana::Config::NETWORK
     end
 
@@ -79,7 +82,10 @@ module Admin
           treasury_authority: treasury
         )
 
-        render json: result.merge(creator_pubkey: creator, treasury_authority: treasury)
+        ticket = operator_relay_ticket("initialize", result[:serialized_tx],
+                                       { creator: creator, signers: signers, threshold: threshold,
+                                         treasury_authority: treasury })
+        render json: result.merge(creator_pubkey: creator, treasury_authority: treasury, relay_ticket: ticket)
       end
     rescue StandardError => e
       render json: { error: e.message }, status: :unprocessable_entity
@@ -94,11 +100,15 @@ module Admin
 
         vault_pda_b58 = Solana::Keypair.encode_base58(Solana::Vault.new.vault_state_pda.first)
 
+        pin = operator_relay_pin("initialize", tx_signature)
+        raise "creator_pubkey is not the built transaction's" if pin && pin[:facts]["creator"] != creator
+
         Solana::TxVerifier.verify!(
           signature: tx_signature,
           instruction_name: "initialize",
           signer_pubkey: creator,
-          writable_pubkey: vault_pda_b58
+          writable_pubkey: vault_pda_b58,
+          **(pin ? { instruction_data: pin[:instruction_data] } : {})
         )
 
         Rails.cache.delete(self.class.uninitialized_cache_key)

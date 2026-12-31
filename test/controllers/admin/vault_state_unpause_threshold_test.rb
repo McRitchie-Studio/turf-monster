@@ -36,6 +36,8 @@ class Admin::VaultStateUnpauseThresholdTest < ActionDispatch::IntegrationTest
 
     def initialize
       @unpause_calls = []
+      # Made here, before Solana::Vault.new is stubbed to this object.
+      @real = Solana::Vault.new(client: RelayStubClient.new)
     end
 
     def read_vault_state
@@ -44,7 +46,9 @@ class Admin::VaultStateUnpauseThresholdTest < ActionDispatch::IntegrationTest
 
     def build_unpause_vault(cosigner_pubkey:, extra_cosigners: [])
       @unpause_calls << { cosigner: cosigner_pubkey, extra_cosigners: extra_cosigners }
-      { serialized_tx: "FAKE_TX_unpause" }
+      # A REAL wire, on a stub RPC: the build seals a relay ticket for it
+      # (Solana::OperatorRelay.issue), and a ticket names a transaction.
+      @real.build_unpause_vault(cosigner_pubkey: cosigner_pubkey, extra_cosigners: extra_cosigners)
     end
   end
 

@@ -78,7 +78,9 @@ module Solana
     #      is refused: its address-table accounts cannot be read here.
     #   2. `Cosign::Expectation` (the same judge the cosign path uses): account
     #      0 is the built wire's fee payer and writable; the signer set is
-    #      exactly that fee payer plus `signer`; the instructions equal the
+    #      exactly that fee payer plus `signer` (or every key in `signers`,
+    #      for an operator action that takes more than one wallet:
+    #      Solana::OperatorRelay); the instructions equal the
     #      built ones (program, ordered accounts, data, order); ComputeBudget
     #      is read and capped; Lighthouse may add assertions only; the recent
     #      blockhash is the one built on.
@@ -91,10 +93,13 @@ module Solana
     #      class cannot fill a slot, so an empty one is a refusal.
     #   5. The transaction's signature is the one the built wire named, when
     #      the built wire already carried its fee payer's signature.
-    def verify!(signed_wire, built_wire:, signer:, instruction:, encoding: :base64)
+    def verify!(signed_wire, built_wire:, instruction:, signer: nil, signers: nil, encoding: :base64)
       built = parse!(built_wire, :base64, :unusable_built_wire)
       message = parse!(signed_wire, encoding, :unparseable_wire)
-      signer_bytes = Cosign.key_bytes(signer)
+      named = [signer, *Array(signers)].compact
+      raise ArgumentError, "name the wallet or wallets that must sign" if named.empty?
+
+      signer_bytes = named.map { |key| Cosign.key_bytes(key) }
 
       expectation =
         begin
@@ -102,8 +107,10 @@ module Solana
         rescue ArgumentError => e
           raise Refused.new(:unusable_built_wire, e.message)
         end
-      unless expectation.cosigners == [signer_bytes]
-        raise Refused.new(:built_wire_signer_mismatch, "the built wire does not name this user as its only cosigner")
+      # A set, not a sequence: the built wire orders its signer slots by its
+      # own account layout, and the caller names who, not where.
+      unless signer_bytes.uniq.size == signer_bytes.size && expectation.cosigners.sort == signer_bytes.sort
+        raise Refused.new(:built_wire_signer_mismatch, "the built wire's cosigners are not exactly the named wallets")
       end
 
       begin
