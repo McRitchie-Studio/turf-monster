@@ -82,6 +82,9 @@
 #     must start with `http:` or `https:`" and every Phantom flow on the site (entry,
 #     contest create, cosign, off-ramp) is dead. Measured, not supposed: that is the exact
 #     error this spec produced when public_rpc_url was mutated to return "".
+#   (2026-12-30: this second spec is GONE. /proof-of-reserves now reads the chain on the
+#   server and hands the browser no endpoint; e2e/proof_of_reserves.spec.js holds the page.
+#   What follows is the record of why the spec existed.)
 #   · /proof-of-reserves printing its endpoint to the visitor as page text. The server
 #     ships that <span x-text="cfg.rpc_url"> EMPTY and Alpine fills it after mount, so the
 #     rendered value exists NOWHERE in the response — verified by reading the raw HTML: the
@@ -1394,6 +1397,11 @@
 # 633 -> 635 (turf-contests-header-stacking): two specs in e2e/contests_header_stacking.spec.js,
 # My Contests leaving under the pinned /contests page header at 1280px and 390px. Chromium, no
 # skip. Derived with bin/e2e-lane-derive --write.
+# 636 -> 636 (turf-proof-of-reserves-rpc): three browser-RPC specs left with the browser read
+# (two in e2e/marketing_stimulus_pages.spec.js, one in e2e/rpc_url_public.spec.js) and three
+# came in e2e/proof_of_reserves.spec.js for the server read: balances with no browser RPC call
+# and no failed request, Refresh, and the unavailable state. Chromium, no skip. Checked with
+# bin/e2e-lane-derive.
 total_specs: 636
 # The @devnet specs, all of them in e2e/devnet-smoke.spec.js, excluded from the PR lane by
 # `--grep-invert "@devnet"` because they need funded devnet wallets: the secrets
