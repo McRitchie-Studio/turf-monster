@@ -20,7 +20,8 @@ class AccountsController < ApplicationController
   # use) is unaffected. Wallet withdraw + key-export are blocked in their own
   # controllers; this covers the account-identity surface.
   before_action :block_account_mutation_while_impersonating,
-                only: %i[update link_solana unlink_google set_inviter update_username confirm_username]
+                only: %i[update link_solana unlink_google set_inviter update_username confirm_username
+                         relay_username username_status]
 
   def show
     @user = current_user
@@ -437,14 +438,17 @@ class AccountsController < ApplicationController
     # users use; they sign the partial TX with the wallet they imported
     # into during the export flow.
     if @user.phantom_wallet? || @user.self_custodied?
-      # Phantom / self-custody: hand the client a partial set_username TX to co-sign.
+      # Phantom / self-custody: hand the client a partial set_username TX to sign.
       # `challenge` is that base64 TX — an opaque blob the engine hands straight to
-      # TM's finalize_hook; the sign/broadcast happens entirely client-side in TM.
-      result = Solana::Vault.new.build_set_username(@user.solana_address, new_username)
+      # TM's finalize_hook. The wallet signs it in the browser; the SERVER sends
+      # it (#relay_username) and reads its fate (#username_status). The wire is
+      # recorded first (Usernames::Rename), and the token names that record, so
+      # a rename that lands is finalized even when the browser never returns.
+      rename = Usernames::Rename.new.prepare!(user: @user, username: new_username)
       render json: {
         status: "needs_step",
-        challenge: result[:serialized_tx],
-        token: sign_username_payload(new_username)
+        challenge: rename.serialized_tx,
+        token: sign_username_payload(new_username, rename.slug)
       }
     else
       # Custodial: the server co-signs with the managed keypair, then mirrors to the DB.
@@ -456,18 +460,79 @@ class AccountsController < ApplicationController
       end
     end
   rescue StandardError => e
-    render json: { status: "error", message: e.message }, status: :unprocessable_entity
+    render json: { status: "error", message: client_safe_message(e) }, status: :unprocessable_entity
   end
 
-  # Phantom username edit, step 2: the wallet co-signed + broadcast the
-  # set_username TX; verify it on-chain (OPSEC-010), then mirror to the DB.
+  # Self-custody username edit, the broadcast. The browser makes no Solana RPC
+  # call: it posts what the wallet returned and the server does the rest.
+  #
+  #   { token, signed_tx }   the wallet SIGNED (desktop, Phantom mobile). The
+  #                          server checks the wire is this user's rename, to
+  #                          the name in the token, simulates it and sends it.
+  #   { token, signature }   the wallet SENT it itself (Solflare, Backpack). The
+  #                          server records that it is in flight.
+  #
+  # Answers { state: pending | confirmed | failed | expired }. Never a keyed
+  # URL and never which check refused a wire.
+  def relay_username
+    @user = current_user
+    rename = username_rename_for(params[:token])
+    return render_rename_throttled if Solana::RelayThrottle.over?("rename_relay", @user.solana_address, limit: 6)
+
+    service = Usernames::Rename.new
+    outcome = rescue_and_log(target: rename, parent: @user) do
+      if params[:signed_tx].present?
+        service.relay!(rename, user: @user, signed_wire: params[:signed_tx].to_s,
+                               encoding: params[:encoding].to_s == "base64" ? :base64 : :base58)
+      else
+        service.report_wallet_broadcast!(rename, user: @user, signature: params[:signature].to_s)
+      end
+    end
+    render json: rename_outcome_json(outcome)
+  rescue ActiveSupport::MessageVerifier::InvalidSignature
+    render json: { status: "error", state: "expired", message: "Rename expired — please try again." }, status: :unprocessable_entity
+  rescue Usernames::Rename::Refused => e
+    render json: { status: "error", state: "refused", message: e.message }, status: :unprocessable_entity
+  rescue Usernames::Rename::Busy => e
+    render json: { status: "error", state: "busy", message: e.message }, status: :service_unavailable
+  rescue StandardError
+    render json: { status: "error", state: "error", message: Usernames::Rename::MESSAGES[:busy] }, status: :unprocessable_entity
+  end
+
+  # Self-custody username edit, the confirmation poll. The server asks its own
+  # RPC provider what became of the rename; the browser asks the server.
+  # Terminal states: confirmed, failed, expired.
+  def username_status
+    @user = current_user
+    rename = username_rename_for(params[:token])
+    return render_rename_throttled if Solana::RelayThrottle.over?("rename_status", @user.solana_address, limit: 60)
+
+    render json: rename_outcome_json(Usernames::Rename.new.status(rename))
+  rescue ActiveSupport::MessageVerifier::InvalidSignature
+    render json: { status: "error", state: "expired", message: "Rename expired — please try again." }, status: :unprocessable_entity
+  rescue Usernames::Rename::Refused => e
+    render json: { status: "error", state: "refused", message: e.message }, status: :unprocessable_entity
+  rescue StandardError
+    render json: { status: "ok", state: "pending", message: Usernames::Rename::MESSAGES[:pending] }
+  end
+
+  # Phantom username edit, step 2: the set_username TX is on chain; verify it
+  # (OPSEC-010), then mirror to the DB.
   # The engine finalize step posts { token, proof }; `proof` is the tx signature
   # TM's finalize_hook returned (legacy { tx_signature } accepted for one deploy).
+  #
+  # A token that names a rename record (every token minted since
+  # turf-wallet-flows-server-broadcast) is finalized FROM THAT RECORD: the
+  # signature is the one the server built, the instruction must carry exactly
+  # the name in the token, and `proof` is not trusted for either. A token
+  # without one is a rename prepared before that ship; it expires in ten
+  # minutes and takes the older path below it.
   def confirm_username
     @user = current_user
     payload = verify_username_payload(params[:token])
     raise "Token issued for a different account" unless payload[:user_id] == @user.id
     new_username = payload[:username]
+    return confirm_recorded_username(payload) if payload[:ptx].present?
 
     user_pda_b58 = Solana::Keypair.encode_base58(
       Solana::Vault.new.user_account_pda(@user.solana_address).first
@@ -487,7 +552,7 @@ class AccountsController < ApplicationController
   rescue ActiveSupport::MessageVerifier::InvalidSignature
     render json: { status: "error", message: "Rename expired — please try again." }, status: :unprocessable_entity
   rescue StandardError => e
-    render json: { status: "error", message: e.message }, status: :unprocessable_entity
+    render json: { status: "error", message: client_safe_message(e) }, status: :unprocessable_entity
   end
 
   # POST /account/initiate_wallet_export
@@ -647,9 +712,54 @@ class AccountsController < ApplicationController
     nil
   end
 
-  def sign_username_payload(username)
+  # `ptx` names the rename's PendingTransaction (Usernames::Rename), so the
+  # relay, the status poll and the finalize all act on the wire the server
+  # built and none of them takes a transaction's identity from the browser.
+  def sign_username_payload(username, ptx_slug = nil)
     Rails.application.message_verifier(:account_username_change)
-         .generate({ user_id: current_user.id, username: username }, expires_in: 10.minutes)
+         .generate({ user_id: current_user.id, username: username, ptx: ptx_slug }.compact, expires_in: 10.minutes)
+  end
+
+  # The rename record a token names, for the signed-in user only.
+  def username_rename_for(token)
+    payload = verify_username_payload(token)
+    rename = Usernames::Rename.find(user: current_user, slug: payload[:ptx]) if payload[:user_id] == current_user.id
+    raise Usernames::Rename::Refused, Usernames::Rename::MESSAGES[:refused] unless rename
+
+    rename
+  end
+
+  def rename_outcome_json(outcome)
+    { status: "ok", state: outcome.state.to_s, signature: outcome.signature, message: outcome.message }
+  end
+
+  def render_rename_throttled
+    render json: { status: "error", state: "busy", message: "Too many attempts. Please wait a minute and try again." },
+           status: :too_many_requests
+  end
+
+  # Finalize a recorded rename: verify what landed, write the name, and pay
+  # the first-rename seed bonus in this request, as before.
+  def confirm_recorded_username(payload)
+    rename = Usernames::Rename.find(user: @user, slug: payload[:ptx])
+    raise Usernames::Rename::Refused, Usernames::Rename::MESSAGES[:refused] unless rename
+
+    outcome = rescue_and_log(target: rename, parent: @user) { Usernames::Rename.new.finalize!(rename) }
+    unless outcome.confirmed?
+      return render json: { status: "error", state: outcome.state.to_s, message: outcome.message },
+                    status: :unprocessable_entity
+    end
+
+    rescue_and_log(target: @user) do
+      seeds = grant_first_username_seeds(@user.reload)
+      render json: { status: "saved", username: @user.username }.merge(seeds || {})
+    end
+  end
+
+  # An error message that is safe to send to a browser: the RPC provider's
+  # error text can carry its keyed URL (Solana::Config.redact_message).
+  def client_safe_message(error)
+    Solana::Config.redact_message(error.message.to_s)
   end
 
   def verify_username_payload(token)

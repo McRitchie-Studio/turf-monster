@@ -407,8 +407,9 @@ class TestController < ApplicationController
   # Stage what /proof-of-reserves' SERVER read finds on chain. The e2e stack's
   # RPC is a dead loopback and the seeded contests' accounts were never
   # created, so this runs the real Solana::ReserveReader against a chain that
-  # answers account bytes (`chain: funded`, every pool holding its prize) or
-  # refuses the connection (`chain: down`), and leaves the reader's own cache
+  # answers account bytes (`chain: funded`, every pool holding its prize),
+  # answers that no account exists (`chain: absent`), or refuses the
+  # connection (`chain: down`), and leaves the reader's own cache
   # entry behind. The page then decodes, caches and renders by its real path.
   #
   # It installs a live cache store, as #warm_entry_tokens does and for the same
@@ -426,9 +427,13 @@ class TestController < ApplicationController
     end
     client = if params[:chain] == "down"
       ReserveFixtures::Client.new(raises: Errno::ECONNREFUSED.new)
+    elsif params[:chain] == "absent"
+      # The provider answers, and says none of the accounts exists: what a
+      # read of the wrong cluster looks like.
+      ReserveFixtures::Client.new({})
     else
       ReserveFixtures::Client.new(targets.flat_map do |t|
-        [[t.contest_pda, ReserveFixtures.contest_account], [t.prize_pool_pda, ReserveFixtures.pool_account(150_000_000)]]
+        [[t.contest_pda, ReserveFixtures.contest_account(slug: t.slug)], [t.prize_pool_pda, ReserveFixtures.pool_account(150_000_000)]]
       end.to_h)
     end
 

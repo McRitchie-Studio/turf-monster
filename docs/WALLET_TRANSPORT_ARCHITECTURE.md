@@ -243,7 +243,7 @@ So there is no single mobile send path:
 
 | Wallet | Mobile send |
 |---|---|
-| Phantom | `signTransaction` deeplink, then **the app broadcasts** — `sendRawTransaction` + `pollConfirmation` stay |
+| Phantom | `signTransaction` deeplink, then **the app broadcasts** — on the SERVER since 2026-12-31 (the page posts the signed bytes to the flow's relay endpoint and polls its status endpoint; no browser `sendRawTransaction`, no `pollConfirmation`) |
 | Solflare | `signAndSendTransaction` — live and recommended, wallet broadcasts |
 | Backpack | `signAndSendTransaction` — live and recommended, wallet broadcasts |
 

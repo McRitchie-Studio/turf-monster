@@ -1199,7 +1199,7 @@ credential.
 | | Constant / method | Env var | Who holds it |
 |---|---|---|---|
 | Server | `Solana::Config::RPC_URL` | `SOLANA_RPC_URL` | Rails, Sidekiq, rake. May carry an api-key. |
-| Browser | `Solana::Config.public_rpc_url` | `SOLANA_PUBLIC_RPC_URL` | Every visitor, logged in or not. Must never carry a credential. |
+| Browser | `Solana::Config.public_rpc_url` | `SOLANA_PUBLIC_RPC_URL` | Since 2026-12-31, only the two admin vault pages (see "The browser makes no RPC call" below). Must never carry a credential. |
 
 **The bug this split closes.** Six surfaces used to emit `RPC_URL` verbatim into
 the response body — `body[data-solana-rpc-url]` in `layouts/application` and
@@ -1249,12 +1249,106 @@ path segment ≥20 chars (Alchemy `/v2/<key>`, QuickNode `/<hash>/`), or an
 unparseable URL. A false positive costs a slower public endpoint and is fixed by
 setting `SOLANA_PUBLIC_RPC_URL`; a false negative publishes a key.
 
-**Operational note.** On mainnet, leaving `SOLANA_PUBLIC_RPC_URL` unset is
-*safe* but *slow*: the browser drops to `https://api.mainnet-beta.solana.com`,
-which rate-limits aggressively and is on the path for Phantom transaction
-submission and `getSignatureStatuses` polling. Set it to a provider key that is
-safe to publish — a domain-restricted key or a public-tier key — and treat it as
-public from the moment it is set.
+**Operational note.** No player flow reads `SOLANA_PUBLIC_RPC_URL` any more, so
+it does not need to be set for them. An earlier version of this note called
+leaving it unset on mainnet "safe but slow". It was not slow, it was broken:
+see the next section.
+
+### The browser makes no RPC call (2026-12-31)
+
+**The defect.** The layout put `data-solana-rpc-url` on every `<body>`, and two
+player flows built a web3.js `Connection` on it. With `SOLANA_PUBLIC_RPC_URL`
+unset, mainnet pages carried `https://api.mainnet-beta.solana.com`, and that
+endpoint answers 403 to any request with an `Origin` header, which is every
+browser request. So:
+
+- **Phantom cash-out**: the player signed, the house cosigned, the row was
+  claimed `sending`, and the page's `sendRawTransaction` was refused. Nothing
+  was broadcast.
+- **Username rename**, desktop and Phantom mobile: signed, then refused at the
+  page's broadcast.
+- **Username rename**, Solflare and Backpack mobile: the wallet broadcast, the
+  page polled `getSignatureStatuses` at the same endpoint for 60 seconds and
+  gave up. The name was on chain and never written in the app.
+
+There is no browser-safe mainnet endpoint to fall back to, and the keyed
+provider URL must never be rendered. So the attribute is gone from the layout,
+`pollConfirmation` is gone from `solana_utils.js`, and the server sends and
+confirms.
+
+**`Solana::SignedRelay`** (`app/services/solana/signed_relay.rb`) is the shared
+piece. It holds no key and signs nothing. `verify!` takes the bytes a wallet
+returned and the bytes the server built, and refuses unless all of these hold:
+
+| Check | Refusal |
+|---|---|
+| Legacy wire that parses (a versioned message is refused) | `unparseable` |
+| Fee payer is the one the server built with | `fee_payer_mismatch` |
+| Signer set is exactly the built one: the fee payer plus the one expected wallet | `signer_set_mismatch` |
+| Every instruction equals a built one, byte for byte. ComputeBudget is capped and Lighthouse assertion variants are the only additions (the rules of `Solana::Cosign::Expectation`, shared with the entry and cash-out cosigns) | `unexpected_instruction` and the Expectation's own reasons |
+| Exactly one instruction of the app's program, with the expected program id, the exact expected data (discriminator and arguments) and the expected leading accounts | `instruction_mismatch` |
+| Blockhash is the built one | `blockhash_mismatch` |
+| Every signature slot is filled and each signature verifies against the message | `signature_invalid` |
+| The transaction signature (slot 0) is the one recorded at build | `signature_mismatch` |
+
+`simulate!` runs the provider's simulation before anything is claimed, so a
+program refusal is provably unsent. `broadcast` never raises: it answers
+`:sent`, `:already_processed`, `:expired` (blockhash not found) or
+`:uncertain` (timeout, provider fault), and logs with the provider URL
+redacted. `read_status` is one history-searched `getSignatureStatuses`.
+
+**Rename.** `Usernames::Rename` (`app/services/usernames/rename.rb`) owns the
+flow, on a `PendingTransaction` row with `tx_type: "set_username"` (kept out of
+the treasury queue by `PendingTransaction.operator_queue`).
+
+1. `POST /account/update_username` builds the wire (`Vault#build_set_username`:
+   the admin is fee payer and signs at build, so the transaction signature is
+   known before the wallet sees it), records the row, and answers the engine's
+   `needs_step` with a token that names the row.
+2. `POST /account/relay_username` takes `{token, signed_tx, encoding}` (the app
+   broadcasts: desktop, Phantom mobile) or `{token, signature}` (the wallet
+   broadcast: Solflare, Backpack). The first is verified as above, simulated,
+   claimed, then sent. The second sends nothing and is accepted only when the
+   signature is the recorded one. Both are idempotent.
+3. `POST /account/username_status` answers `pending`, `confirmed`, `failed` or
+   `expired`. A status read that fails is `pending`, never `expired`.
+4. `POST /account/confirm_username` finalizes from the server's record and
+   ignores the `proof` the page sends. `Solana::TxVerifier` now also pins the
+   instruction's full data, so a `set_username` for one name cannot stand as
+   proof of a rename to another (a gap in the earlier verify: it checked the
+   discriminator, the signer and the writable account, not the arguments).
+5. `Usernames::RenameReconcileJob` (every 2 minutes, `config/schedule.yml`)
+   finalizes every open row whose transaction landed, closes the ones that
+   failed or expired, and gives up with an `ErrorLog` after 24 hours. A rename
+   that landed is written whether or not the user came back. The job does not
+   grant the first-username seed bonus: that stays in the user's own request.
+
+**Phantom cash-out.** `Cdp::OfframpSendsController#cosign` judges, cosigns and
+simulates as before, claims the row, then broadcasts the cosigned bytes itself
+and answers `{state: "pending", tx_signature}`. The cosigned bytes no longer
+return to the browser. `POST /cdp/offramp/send_status` reads the chain for the
+page (`confirmed` records the send and schedules `Cdp::OfframpPollJob`), and
+`Cdp::OfframpRelayVerifyJob` does the same without a page. A `failed` or
+`expired` send is left for `#cosign`'s existing counted re-arm when the user
+retries; neither new path rewinds a row or sends a second wire.
+
+**Throttles.** Rack::Attack `wallet_relay/user` (10 a minute) and
+`wallet_relay_status/user` (60 a minute), and `Solana::RelayThrottle` per
+wallet address inside each action (6 a minute to relay, 60 a minute to read).
+
+**Still broadcasting from the browser:** `/admin/vault_state` (pause and
+unpause) and `/admin/vault_init`. They take `@rpc_url` and call
+`sendRawTransaction` from the operator's browser, so on mainnet they meet the
+same 403 unless `SOLANA_PUBLIC_RPC_URL` names an endpoint that accepts a
+browser. They are the only files `test/integration/no_browser_rpc_guard_test.rb`
+allows to name an endpoint, and that list may only shrink.
+
+**Guards.** `test/integration/no_browser_rpc_guard_test.rb` (source scan,
+rendered pages with a keyed server URL, the rename endpoints' answers), and
+three Playwright files that answer 403 to any browser JSON-RPC request and
+assert none was made: `e2e/rpc_url_public.spec.js`,
+`e2e/username_rename_callback_registration.spec.js`,
+`e2e/offramp_house_pays_fee.spec.js`.
 
 **Proof of reserves reads on the server.** Measured 2026-12-30:
 `api.mainnet-beta.solana.com` answers 403 to any request that carries an
@@ -1270,8 +1364,15 @@ through `Solana::ReserveReader`:
   is held 15 seconds (`FAILURE_HOLD`). The `proof_of_reserves/ip` throttle caps one IP on a cold
   window. A Redis outage turns off both (they share it); every load then reads the chain.
 - It checks before it trusts: the program owns the Contest account, the
-  discriminator is `Contest`, the pool is a 165-byte SPL token account of
+  discriminator is `Contest`, the account's own `contest_id` equals
+  `sha256(slug)` (which ties the database's Contest address to the
+  slug-derived pool), and the pool is a 165-byte SPL token account of
   `USDC_MINT`. Anything else is `:unreadable`.
+- A read with no good row is `:unavailable`. When every listed Contest account
+  reads null the banner says "Balance unavailable", never "Solvent" over $0.00.
+- One reader on a cold cache: the first request takes a short lock and reads,
+  the others wait for its answer, so eight loads at once make one provider
+  call. A waiter that gets no answer reads for itself.
 - A read that fails is never a zero. The page shows "Balance unavailable" with
   the time of the last good read, shows no total unless every contest was
   read, and keeps the Solana Explorer links in every state. A prize-pool
@@ -1289,7 +1390,8 @@ cross clusters; an explicit `SOLANA_PUBLIC_RPC_URL` can, so set it per app.
 Guards: `test/services/solana/public_rpc_url_test.rb` (the primitive) and
 `test/integration/rpc_credential_not_in_browser_test.rb` (every browser surface,
 plus a standing ban on any `.erb` or `app/javascript` file naming the server
-constant at all).
+constant at all), and `test/integration/no_browser_rpc_guard_test.rb` (no page
+is handed any RPC URL).
 
 ## RPC wait bounds
 

@@ -31,12 +31,30 @@ class ProofOfReservesPageTest < ActionDispatch::IntegrationTest
     Rails.cache = previous
   end
 
-  def chain(pool: pool_account(150_000_000), contest: contest_account)
+  def chain(pool: pool_account(150_000_000), contest: contest_account(slug: @contest.slug))
     ReserveFixtures::Client.new({ CONTEST_PDA => contest, @pool_pda => pool })
   end
 
   def explorer_links(row)
     row.css('[data-field="links"] a').map { |a| a["href"] }
+  end
+
+  test "when no listed Contest account is found the banner says unavailable, not Solvent at $0.00" do
+    root = visit(chain(pool: nil, contest: nil))
+
+    assert_equal "unavailable", root["data-reserves-status"]
+    banner = root.css('[data-field="solvency"]').text.strip
+    assert_equal "Balance unavailable", banner
+    assert_no_match(/Solvent/, root.text)
+    assert_no_match(/\$0\.00/, root.text, "no total is printed for a read that found nothing")
+    assert_match(/The listed contest account was not found on chain/, root.css('[data-field="unavailable"]').text.squish)
+  end
+
+  test "a Contest address that holds another contest's account shows no balance for it" do
+    root = visit(chain(contest: contest_account(slug: "some-other-contest")))
+
+    assert_equal "unavailable", root["data-reserves-status"]
+    assert_equal "Balance unavailable", root.css('[data-field="solvency"]').text.strip
   end
 
   test "the page renders the balances the server read, with one provider call" do
@@ -147,7 +165,7 @@ class ProofOfReservesPageTest < ActionDispatch::IntegrationTest
   end
 
   test "a settled contest owes nothing and is not called short" do
-    root = visit(chain(pool: nil, contest: contest_account(status: "Settled")))
+    root = visit(chain(pool: nil, contest: contest_account(slug: @contest.slug, status: "Settled")))
     assert_equal "Solvent", root.at_css('[data-field="solvency"]').text.strip
     assert_equal "$0.00", root.at_css('[data-field="obligations"]').text.strip
     assert_equal "Settled: no prize is owed from this pool", root.at_css('[data-field="poolNote"]').text

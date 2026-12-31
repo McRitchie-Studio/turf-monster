@@ -33,7 +33,12 @@ module Solana
     # "ask again", never as "it failed" (recovery-never-fails-landed-entries).
     class NotFound < VerificationError; end
 
-    def self.verify!(signature:, instruction_name:, signer_pubkey: nil, writable_pubkey: nil, client: nil)
+    # `instruction_data:` pins the WHOLE instruction data, not only its
+    # discriminator. Without it a caller learns that the transaction called
+    # the instruction, and nothing about its arguments: a `set_username` for
+    # one name verified as proof of a rename to another.
+    def self.verify!(signature:, instruction_name:, signer_pubkey: nil, writable_pubkey: nil, client: nil,
+                     instruction_data: nil)
       raise VerificationError, "Transaction signature required" if signature.blank?
 
       client ||= Solana::Config.client
@@ -71,6 +76,10 @@ module Solana
 
       match = find_matching_instruction(message["instructions"], account_keys, program_id, expected_discriminator)
       raise VerificationError, "Transaction does not contain a `#{instruction_name}` instruction on program #{program_id}" unless match
+
+      if instruction_data && Solana::Keypair.decode_base58(match["data"]).b != instruction_data.b
+        raise VerificationError, "The `#{instruction_name}` instruction does not carry the expected arguments"
+      end
 
       verify_signer!(account_keys, num_signers, signer_pubkey) if signer_pubkey
       verify_writable!(account_keys, num_signers, num_readonly_signed, num_readonly_unsigned, total, writable_pubkey) if writable_pubkey

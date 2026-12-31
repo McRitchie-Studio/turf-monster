@@ -84,6 +84,8 @@ grep -n '^  throttle("' config/initializers/rack_attack.rb
 | Interactive | `prepare_entry/ip` | 30 / min | ip (regex `/contests/:id/prepare_entry`) |
 | Interactive | `check_funding/ip` | 30 / min | ip (regex `/contests/:id/check_funding`) |
 | Interactive | `update_username/ip` | 10 / min | ip |
+| Money | `wallet_relay/user` | 10 / min | session user id, ip fallback (`POST /account/relay_username`: the server checks and broadcasts a wallet-signed rename). The action also limits each wallet address to 6 / min (`Solana::RelayThrottle`). |
+| Money | `wallet_relay_status/user` | 60 / min | session user id, ip fallback (`POST /account/username_status` + `POST /cdp/offramp/send_status`: each is one paid provider read). Each action also limits the wallet address to 60 / min. |
 | Interactive | `drop_signups/ip` | 10 / hour (60 in development) | ip (`POST /drop-signups`, the anonymous slate-drop notify-me form on `/turf-monster-v2`; the route is `format: false`). The form reads the 429 itself and says "Too many tries". |
 | Interactive | `drop_signups/email` | 5 / hour | stripped, downcased email param |
 | Interactive | `referral_visits/ip` | 20 / min | ip. Not a throttle rule and never a 429: `ReferralVisitTracking` asks `Rack::Attack.referral_visit_allowed?` before each `referral_visits` write, and past the limit the page is served and the click is not recorded. Off when rack-attack is disabled. |

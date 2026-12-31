@@ -4,15 +4,25 @@
 // (single source of truth for destination resolution + amount — the client
 // never dictates either; /cdp/offramp/prepare_send cross-checks the optional
 // toAddress/amountBaseUnits expectations against its own row), Phantom signs,
-// the SERVER cosigns, the client broadcasts, then the signature is reported
-// back to /cdp/offramp/sent where it is verified on-chain before recording.
+// the SERVER cosigns AND BROADCASTS, and the server reads the outcome.
 //
 // The cosign hop exists because the HOUSE is the fee payer on this wire
 // (phantom-cashout-needs-sol): a player holding USDC and zero SOL could not
 // otherwise withdraw at all. Phantom fills its own signature slot, the admin
-// slot stays empty until /cdp/offramp/cosign_send fills it, and only then are
-// the bytes broadcastable — which is why the Phantom-signed tx is serialized
-// with requireAllSignatures:false before it is sent back up.
+// slot stays empty until /cdp/offramp/cosign_send fills it — which is why the
+// Phantom-signed tx is serialized with requireAllSignatures:false before it is
+// sent up.
+//
+// THIS PAGE MAKES NO SOLANA RPC CALL. It used to take the cosigned bytes back
+// and send them itself (a web3.js Connection, sendRawTransaction, then a
+// getSignatureStatuses poll) against the endpoint the layout handed every
+// visitor. On mainnet that was the public cluster endpoint, which answers 403
+// to any request carrying an Origin header: the cash-out was signed by the
+// player, signed by the house, claimed on the server, and never sent. The
+// keyed provider cannot be given to a browser, so the server sends the wire
+// through its own provider inside cosign_send, and this page asks the server
+// what became of it (/cdp/offramp/send_status). The cosigned bytes never come
+// back here.
 //
 // Usage (offramp return page / cash-out prompt):
 //   const sig = await window.buildAndSendOfframpUsdcTransfer({
@@ -36,7 +46,6 @@ export async function buildAndSendOfframpUsdcTransfer(opts) {
 
   var csrfToken = document.querySelector('meta[name="csrf-token"]');
   csrfToken = csrfToken ? csrfToken.content : null;
-  var rpcUrl = document.body.dataset.solanaRpcUrl || "https://api.devnet.solana.com";
   var fetcher = window.authedFetch || window.fetch;
   var postJson = async function (url, body) {
     var resp = await fetcher(url, {
@@ -75,43 +84,52 @@ export async function buildAndSendOfframpUsdcTransfer(opts) {
   }
   var signed = await provider.signTransaction(tx);
 
-  // 3. Server cosigns the admin (fee payer) slot. requireAllSignatures:false —
-  //    the admin slot is still empty here, so a default serialize() would throw
-  //    rather than hand us the bytes to send up. The server re-derives the
-  //    destination and amount itself and refuses any wire that is not the
-  //    cash-out it prepared, so this round trip cannot widen what gets signed.
-  onStatus("Confirming the transfer...");
+  // 3. Server cosigns the admin (fee payer) slot, then BROADCASTS.
+  //    requireAllSignatures:false — the admin slot is still empty here, so a
+  //    default serialize() would throw rather than hand us the bytes to send
+  //    up. The server re-derives the destination and amount itself and refuses
+  //    any wire that is not the cash-out it prepared, so this round trip cannot
+  //    widen what gets signed. It answers with the transaction's signature and
+  //    `state: "pending"`; the bytes stay on the server.
+  onStatus("Sending USDC to Coinbase...");
   var wireToCosign = btoa(
     String.fromCharCode.apply(null, signed.serialize({ requireAllSignatures: false }))
   );
-  var cosigned = await postJson("/cdp/offramp/cosign_send", {
+  var sent = await postJson("/cdp/offramp/cosign_send", {
     partner_user_ref: partnerUserRef,
     signed_tx: wireToCosign,
   });
 
-  // 4. Broadcast + confirm (same HTTP-poll confirmation as lock_contest).
-  onStatus("Sending USDC to Coinbase...");
-  var fullySigned = Uint8Array.from(atob(cosigned.signed_tx), function (c) {
-    return c.charCodeAt(0);
-  });
-  var connection = new solanaWeb3.Connection(rpcUrl, "confirmed");
-  var signature = await connection.sendRawTransaction(fullySigned, {
-    skipPreflight: true,
-    maxRetries: 3,
-  });
-
+  // 4. Confirmation — the server reads the chain, this page asks the server.
+  //    Three terminal states. `confirmed`: the server has verified and
+  //    recorded the send and nudged the Coinbase status poll, so there is no
+  //    separate report step any more. `failed` and `expired`: no USDC moved,
+  //    and the server's sentence says so.
+  //
+  //    THE DEADLINE IS NOT A FAILURE. A send that outlives this page's wait is
+  //    still settled by the server (Cdp::OfframpRelayVerifyJob), and a second
+  //    cash-out built while the first may still land is exactly the double
+  //    send the server refuses. So the copy says: do not send it again.
   onStatus("Waiting for Solana confirmation...");
-  await window.pollConfirmation(rpcUrl, signature);
+  var intervalMs = window.tmOfframpPollIntervalMs || 2000;
+  var deadline = Date.now() + (window.tmOfframpPollLimitMs || 90000);
+  var answer = sent || {};
+  for (;;) {
+    if (answer.state === "confirmed") break;
+    if (answer.state === "failed" || answer.state === "expired") {
+      throw new Error(answer.message || "The transfer did not go through. Please start the cash-out again.");
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(
+        "Your transfer is still confirming on Solana. Please do not send it again: " +
+          "this cash-out updates on its own once the transfer lands."
+      );
+    }
+    await new Promise(function (resolve) { setTimeout(resolve, intervalMs); });
+    answer = await postJson("/cdp/offramp/send_status", { partner_user_ref: partnerUserRef });
+  }
 
-  // 5. Report back — server verifies the signature on-chain, records it on
-  //    the ramp row, and nudges the CDP status poll to reconcile.
-  onStatus("Recording your send...");
-  await postJson("/cdp/offramp/sent", {
-    partner_user_ref: partnerUserRef,
-    tx_signature: signature,
-  });
-
-  return signature;
+  return answer.tx_signature || sent.tx_signature;
 }
 
 window.buildAndSendOfframpUsdcTransfer = buildAndSendOfframpUsdcTransfer;

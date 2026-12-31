@@ -83,6 +83,9 @@
           <% if reserves.status == :partial %>
             <%= reserves.unreadable_count %> of <%= contests.size %> contests could not be read from chain <%= stamp.call(reserves.read_at) %>,
             so no total is shown. A total that leaves a contest out would be a wrong number.
+          <% elsif reserves.none_found? %>
+            <%= contests.size == 1 ? "The listed contest account was not found" : "None of the #{contests.size} listed contest accounts was found" %>
+            on chain <%= stamp.call(reserves.read_at) %>, so no balance is shown. This does not mean the reserves are empty.
           <% else %>
             The chain could not be read <%= stamp.call(reserves.read_at) %>, so no balance is shown.
             This does not mean the reserves are empty.

@@ -312,8 +312,11 @@ class Cdp::OfframpSendsControllerTest < ActionDispatch::IntegrationTest
 
       assert_response :success
       body = JSON.parse(response.body)
-      assert_equal "COSIGNED_PHANTOM_SIGNED_WIRE", body["signed_tx"]
       assert_equal "FakeOfframpSendSig", body["tx_signature"]
+      assert_equal "pending", body["state"]
+      refute body.key?("signed_tx"), "the browser is handed the signature, never bytes it would have to broadcast"
+      assert_equal ["COSIGNED_PHANTOM_SIGNED_WIRE"], vault.client.sent_transactions,
+                   "the SERVER broadcasts the house-signed wire, once"
 
       # THE EXPECTATION IS BUILT FROM THE SERVER'S OWN STATE AND TAKES NO WIRE.
       # That is the point of the shape: the server states the cash-out from the
@@ -475,6 +478,7 @@ class Cdp::OfframpSendsControllerTest < ActionDispatch::IntegrationTest
                  "is only real if the bytes are withheld"
       assert_match(/already being sent/, body["error"])
       assert_nil ramp.reload.sent_signature
+      assert_empty vault.client.sent_transactions, "and nothing is broadcast for a claim that was lost"
     end
   end
 
@@ -499,9 +503,9 @@ class Cdp::OfframpSendsControllerTest < ActionDispatch::IntegrationTest
       cosign_post(ramp, vault: vault)
 
       assert_response :success
-      assert_equal "COSIGNED_PHANTOM_SIGNED_WIRE", JSON.parse(response.body)["signed_tx"]
+      assert_equal ["COSIGNED_PHANTOM_SIGNED_WIRE"], vault.client.sent_transactions
       assert_equal ["COSIGNED_PHANTOM_SIGNED_WIRE"], vault.offramp_preflight_calls,
-                   "the simulation runs on the exact house-signed bytes that are returned"
+                   "the simulation runs on the exact house-signed bytes that are broadcast"
       assert_equal({ status: "cdp_created", sent_signature: nil }, row_at_simulation,
                    "the claim is taken only AFTER the simulation passes, so a failed or interrupted " \
                    "simulation can never leave a row claiming a signature that was not returned")
@@ -554,7 +558,7 @@ class Cdp::OfframpSendsControllerTest < ActionDispatch::IntegrationTest
       cosign_post(ramp, vault: FakeVault.new)
 
       assert_response :success
-      assert_equal "COSIGNED_PHANTOM_SIGNED_WIRE", JSON.parse(response.body)["signed_tx"]
+      assert_equal "FakeOfframpSendSig", JSON.parse(response.body)["tx_signature"]
       assert ramp.reload.sending?
     end
   end
@@ -849,6 +853,208 @@ class Cdp::OfframpSendsControllerTest < ActionDispatch::IntegrationTest
 
       assert_response :success
       assert_equal 990_000, vault.offramp_unsigned_calls.first[:amount]
+    end
+  end
+  # ── The server broadcasts and confirms (turf-wallet-flows-server-broadcast) ─
+  #
+  # The page used to be handed the house-signed bytes and send them itself. On
+  # mainnet the endpoint it was given answers 403 to a browser, so a cash-out
+  # was signed, house-signed, claimed, and never sent. The server now sends,
+  # and the page polls #send_status. These pin the order (claim, then send),
+  # that a refused wire is never sent, and the three terminal states.
+
+  test "cosign_send broadcasts nothing when the guard, the simulation or the window refuses" do
+    with_cdp_ramp do
+      log_in_as @user
+
+      rejecting = FakeVault.new
+      rejecting.offramp_cosign_raises = "unexpected_instruction: ix 3 was not built"
+      cosign_post(create_ramp(wallet_mode: "web3"), vault: rejecting)
+      assert_response :unprocessable_entity
+      assert_empty rejecting.client.sent_transactions, "a wire that is not this cash-out is never sent"
+
+      simulating = FakeVault.new
+      simulating.offramp_preflight_raises = "Pre-flight simulation failed: blocked"
+      cosign_post(create_ramp(wallet_mode: "web3"), vault: simulating)
+      assert_response :unprocessable_entity
+      assert_empty simulating.client.sent_transactions, "a wire the program would refuse is never sent"
+
+      late = FakeVault.new
+      cosign_post(create_ramp(wallet_mode: "web3", cashout_deadline_at: 1.minute.from_now), vault: late)
+      assert_response :unprocessable_entity
+      assert_empty late.client.sent_transactions
+    end
+  end
+
+  test "cosign_send claims the row before it sends, so a send is never unrecorded" do
+    with_cdp_ramp do
+      ramp = create_ramp(wallet_mode: "web3")
+      log_in_as @user
+
+      row_at_send = nil
+      vault = FakeVault.new
+      original = vault.client.method(:send_transaction)
+      vault.client.define_singleton_method(:send_transaction) do |wire, **options|
+        fresh = CdpRampTransaction.find(ramp.id)
+        row_at_send = { status: fresh.status, sent_signature: fresh.sent_signature, anchored: fresh.broadcast_at.present? }
+        original.call(wire, **options)
+      end
+      cosign_post(ramp, vault: vault)
+
+      assert_response :success
+      assert_equal({ status: "sending", sent_signature: "FakeOfframpSendSig", anchored: true }, row_at_send)
+    end
+  end
+
+  test "cosign_send answers pending when the send times out, and keeps the claim" do
+    with_cdp_ramp do
+      ramp = create_ramp(wallet_mode: "web3")
+      log_in_as @user
+
+      vault = FakeVault.new(send_raises: Net::ReadTimeout.new("Net::ReadTimeout with https://rpc.example.test/?api-key=SECRETKEY123"))
+      cosign_post(ramp, vault: vault)
+
+      assert_response :success
+      body = JSON.parse(response.body)
+      assert_equal "pending", body["state"]
+      assert_equal "uncertain", body["broadcast"]
+      refute_includes response.body, "SECRETKEY123"
+      assert ramp.reload.sending?, "the wire may be on its way: the row is never rewound on a send's answer"
+      assert_equal "FakeOfframpSendSig", ramp.sent_signature
+    end
+  end
+
+  test "cosign_send schedules the check that needs no browser" do
+    with_cdp_ramp do
+      ramp = create_ramp(wallet_mode: "web3")
+      log_in_as @user
+
+      assert_enqueued_with(job: Cdp::OfframpRelayVerifyJob, args: [{ ramp_id: ramp.id }]) do
+        cosign_post(ramp, vault: FakeVault.new)
+      end
+    end
+  end
+
+  def status_post(ramp, statuses: {}, status_raises: nil)
+    fake_client = FakeSolanaClient.new(statuses, status_raises: status_raises)
+    stub_solana_client(fake_client) do
+      post cdp_offramp_send_status_path, params: { partner_user_ref: ramp.partner_user_ref }, as: :json
+    end
+    fake_client
+  end
+
+  def sending_ramp(broadcast_at: 20.seconds.ago, **attrs)
+    create_ramp(wallet_mode: "web3", status: "sending", sent_signature: "RelayedSig111", broadcast_at: broadcast_at, **attrs)
+  end
+
+  test "send_status: pending while the send is absent inside its blockhash window" do
+    with_cdp_ramp do
+      ramp = sending_ramp
+      log_in_as @user
+
+      status_post(ramp)
+
+      assert_response :success
+      assert_equal "pending", JSON.parse(response.body)["state"]
+      assert ramp.reload.sending?
+    end
+  end
+
+  test "send_status: confirmed records the send and nudges the Coinbase poll" do
+    with_cdp_ramp do
+      ramp = sending_ramp
+      log_in_as @user
+
+      assert_enqueued_with(job: Cdp::OfframpPollJob) do
+        status_post(ramp, statuses: { "RelayedSig111" => { "err" => nil, "confirmationStatus" => "confirmed" } })
+      end
+
+      body = JSON.parse(response.body)
+      assert_equal "confirmed", body["state"]
+      assert_equal "RelayedSig111", body["tx_signature"]
+      assert ramp.reload.sent?
+
+      client = status_post(ramp)
+      assert_equal "confirmed", JSON.parse(response.body)["state"]
+      assert_empty client.status_calls, "a recorded send is not asked about again"
+    end
+  end
+
+  test "send_status: failed is terminal for the page and leaves the row for the counted re-arm" do
+    with_cdp_ramp do
+      ramp = sending_ramp
+      log_in_as @user
+
+      status_post(ramp, statuses: { "RelayedSig111" => failed_status })
+
+      body = JSON.parse(response.body)
+      assert_equal "failed", body["state"]
+      assert_match(/no USDC was sent/, body["message"])
+      ramp.reload
+      assert ramp.sending?, "only #cosign rewinds, and it counts the house-paid failure when it does"
+      assert_equal 0, ramp.failed_send_count
+    end
+  end
+
+  test "send_status: expired only once the blockhash window has lapsed" do
+    with_cdp_ramp do
+      ramp = sending_ramp(broadcast_at: 6.minutes.ago)
+      log_in_as @user
+
+      status_post(ramp)
+
+      assert_equal "expired", JSON.parse(response.body)["state"]
+      assert ramp.reload.sending?
+    end
+  end
+
+  test "send_status: a status read that fails is pending, never expired" do
+    with_cdp_ramp do
+      ramp = sending_ramp(broadcast_at: 6.minutes.ago)
+      log_in_as @user
+
+      status_post(ramp, status_raises: "HTTP 429 from https://rpc.example.test/?api-key=SECRETKEY123")
+
+      assert_response :success
+      assert_equal "pending", JSON.parse(response.body)["state"],
+                   "an unanswered read past the window would otherwise read as 'never landed'"
+      refute_includes response.body, "SECRETKEY123"
+    end
+  end
+
+  test "send_status refuses another user's cash-out, a managed one, and reports one not yet sent" do
+    with_cdp_ramp do
+      theirs = sending_ramp(user: users(:sam))
+      managed = create_ramp(wallet_mode: "web2")
+      fresh = create_ramp(wallet_mode: "web3")
+      log_in_as @user
+
+      client = status_post(theirs)
+      assert_response :not_found
+      assert_empty client.status_calls, "no provider call is spent on a row that is not the viewer's"
+
+      status_post(managed)
+      assert_response :unprocessable_entity
+
+      client = status_post(fresh)
+      assert_equal "idle", JSON.parse(response.body)["state"]
+      assert_empty client.status_calls
+    end
+  end
+
+  test "send_status is limited per wallet" do
+    with_cdp_ramp do
+      ramp = sending_ramp
+      log_in_as @user
+
+      Rails.stub(:cache, ActiveSupport::Cache::MemoryStore.new) do
+        travel_to Time.zone.at(Time.current.to_i / 60 * 60) do
+          60.times { status_post(ramp) }
+          assert_response :success
+          status_post(ramp)
+          assert_response :too_many_requests
+        end
+      end
     end
   end
 end

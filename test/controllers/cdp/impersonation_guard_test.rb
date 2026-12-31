@@ -44,7 +44,9 @@ class Cdp::ImpersonationGuardTest < ActionDispatch::IntegrationTest
       [ cdp_offramp_confirm_send_path, ref ],
       [ cdp_offramp_prepare_send_path, ref ],
       [ cdp_offramp_cosign_send_path, ref.merge(signed_tx: "AA==") ],
-      [ cdp_offramp_sent_path, ref.merge(tx_signature: "sig") ]
+      [ cdp_offramp_sent_path, ref.merge(tx_signature: "sig") ],
+      # Reads the chain, and on a landed send records it and queues the poll.
+      [ cdp_offramp_send_status_path, ref ]
     ]
   end
 
@@ -75,7 +77,8 @@ class Cdp::ImpersonationGuardTest < ActionDispatch::IntegrationTest
                  .map { |r| "#{r.defaults[:controller]}##{r.defaults[:action]}" }.uniq.sort
 
     assert_equal %w[
-      cdp/offramp_sends#confirm cdp/offramp_sends#cosign cdp/offramp_sends#prepare cdp/offramp_sends#sent
+      cdp/offramp_sends#confirm cdp/offramp_sends#cosign cdp/offramp_sends#prepare
+      cdp/offramp_sends#send_status cdp/offramp_sends#sent
       cdp/ramp_sessions#create_offramp cdp/ramp_sessions#create_onramp
       cdp/returns#offramp cdp/returns#onramp cdp/returns#status
     ], drawn, "a new CDP route needs a case here"

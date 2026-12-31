@@ -1143,9 +1143,14 @@ Edit flow:
 - Managed-wallet users call `POST /account/update_username`; the server signs
   `set_username` and mirrors the DB column.
 - Phantom or self-custodied users call `POST /account/update_username`, receive
-  a partial transaction, sign in the wallet, then call
-  `POST /account/confirm_username`; the server verifies the transaction before
-  mirroring the DB column.
+  a partial transaction and sign it in the wallet. The page hands the signed
+  bytes to `POST /account/relay_username` (the server checks them and
+  broadcasts; the browser makes no Solana RPC call), polls
+  `POST /account/username_status`, then calls
+  `POST /account/confirm_username`; the server verifies the transaction from
+  its own record before mirroring the DB column. A rename that lands after the
+  user leaves is finalized by `Usernames::RenameReconcileJob`. Detail:
+  "The browser makes no RPC call" in `docs/SOLANA.md`.
 
 ## Admin Authorization
 

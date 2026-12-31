@@ -35,6 +35,12 @@ module Solana
       rows[contest_pda] || { state: :unreadable, reason: "This contest was not part of the read." }
     end
 
+    # Every listed Contest account read as absent. The reader calls that
+    # :unavailable (see ReserveReader); the page says which kind it is.
+    def none_found?
+      rows.any? && rows.values.all? { |row| row[:state] == :missing }
+    end
+
     def unreadable_count
       rows.values.count { |row| row[:state] == :unreadable }
     end

@@ -119,12 +119,23 @@ class RpcCredentialNotInBrowserTest < ActionDispatch::IntegrationTest
 
   # --- the application layout: EVERY page, logged in or out ---
 
-  test "the application layout hands the browser a non-credentialed RPC URL" do
+  # THE LAYOUT HANDS THE BROWSER NO RPC URL AT ALL, since
+  # turf-wallet-flows-server-broadcast. This test used to demand a non-blank,
+  # non-credentialed value here, on the reasoning in assert_browser_rpc_clean:
+  # the client transaction flows needed one. They no longer exist. The value it
+  # demanded was, on mainnet, the public cluster endpoint, which answers 403 to
+  # a browser, so every flow that used it failed. The server broadcasts and
+  # confirms now (Solana::SignedRelay), and a URL that is never emitted cannot
+  # carry a credential. test/integration/no_browser_rpc_guard_test.rb holds the
+  # wider rule.
+  test "the application layout hands the browser no RPC URL at all" do
     with_keyed_rpc_url do
       get contests_path
       assert_response :success
-      assert_browser_rpc_clean(body_data_solana_rpc_url(response.body), response.body,
-                               "layouts/application body[data-solana-rpc-url]")
+      assert_no_match(/#{Regexp.escape(SENTINEL)}/, response.body,
+        "layouts/application: the server's api-keyed RPC URL reached the browser response body")
+      assert_nil body_data_solana_rpc_url(response.body),
+        "layouts/application: data-solana-rpc-url is back on <body>. No page makes a Solana RPC call; "         "the server relays and confirms."
     end
   end
 
@@ -158,8 +169,8 @@ class RpcCredentialNotInBrowserTest < ActionDispatch::IntegrationTest
 
     assert_response :success
     assert_no_match(/#{Regexp.escape(SENTINEL)}/, response.body, "the provider credential reached the public page")
-    # The layout's body[data-solana-rpc-url] serves the wallet flows and is
-    # guarded above; this is about what the PAGE itself hands over.
+    # The layout hands over no endpoint either (guarded above); this is about
+    # what the PAGE itself hands over.
     page = css_select('[data-test="proof-of-reserves"][data-reserves-status="unavailable"]').first
     assert page, "the page did not render its unavailable state"
     assert_no_match(/helius|rpc-url|api\.(?:mainnet-beta|devnet|testnet)\.solana\.com/i, page.to_html,

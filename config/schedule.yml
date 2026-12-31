@@ -89,6 +89,19 @@ entry_payment_sweep:
     none when there is none.
   queue: default
 
+username_rename_reconcile:
+  cron: "*/2 * * * *"    # every 2 minutes
+  class: Usernames::RenameReconcileJob
+  active_job: true
+  description: >-
+    Settle every open self-custody username rename from the chain
+    (Usernames::Rename): one that landed is verified and its name written, one
+    that failed or whose blockhash lapsed is closed. This is the path for a
+    rename whose browser never came back (tab closed, wallet sent it itself).
+    Reads only and holds no key, so a retried run can send nothing. One status
+    read per open rename and none when there is none.
+  queue: default
+
 referral_visit_prune:
   cron: "29 4 * * *"     # daily at 04:29 UTC (off-peak, after the two sweepers above)
   class: ReferralVisitPruneJob

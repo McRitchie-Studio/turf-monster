@@ -90,7 +90,6 @@ module Admin
         add: params[:add].to_s
       }
       @network   = Solana::Config::NETWORK
-      @rpc_url   = Solana::Config.public_rpc_url
       @program_id = Solana::Config::PROGRAM_ID
 
       # (1) THE VAULT SIGNER SET — all five slots, from chain.

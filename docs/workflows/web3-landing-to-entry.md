@@ -118,7 +118,7 @@ Phantom must be installed in the browser or available via mobile deep link.
    - `runHoldValidations()` (`:1713-1743`) hits `GET /geo/check` first
      (`:1715`); a blocked state aborts into the `Location Restricted` redirect
      modal (`:1719`). That route is drawn by the engine now, behind
-     `config.draw_geo_routes`, not by this app (`config/routes.rb:671-677`).
+     `config.draw_geo_routes`, not by this app (`config/routes.rb:674-680`).
    - `confirmEntry()` (`_turf_totals_board.html.erb:1760-2282`) short-circuits
      to `showLoginModal()` when the session is a guest (`:1769-1773`), which
      opens the auth wizard at `step: 'credentials'` (`:1128-1141`) — the entry
@@ -261,7 +261,7 @@ Phantom must be installed in the browser or available via mobile deep link.
        `build_enter_contest_with_token` (`:1106-1112`); otherwise the currency
        is resolved USDC-or-USDT (`:1039-1055`) and it builds
        `vault.build_enter_contest` (`:1123-1129`,
-       `app/services/solana/vault.rb:2368`). Either way the transaction comes
+       `app/services/solana/vault.rb:2374`). Either way the transaction comes
        back FULLY UNSIGNED.
      - Persists a `PendingTransaction` with `tx_type: "enter_contest"`,
        `status: "pending"`, `target: entry` and a metadata blob naming the entry
@@ -289,12 +289,12 @@ Phantom must be installed in the browser or available via mobile deep link.
      (`Solana::Cosign::Completer#complete`).
      - Re-runs `entry.assert_enterable!` BEFORE anything irreversible (`:1348`).
      - `Solana::Vault#cosign_expectation` (`:1377-1381`,
-       `app/services/solana/vault.rb:3678-3699`) rebuilds the expectation from
+       `app/services/solana/vault.rb:3684-3705`) rebuilds the expectation from
        the wire the server stored on the `PendingTransaction`, for this entry
        and wallet, and `Solana::Cosign::Expectation` judges the returned bytes
        against it before anything is signed.
      - `Solana::Vault#cosign_and_broadcast_entry` (definition
-       `app/services/solana/vault.rb:3802-3807`, called at
+       `app/services/solana/vault.rb:3808-3813`, called at
        `app/controllers/contests_controller.rb:1399-1407`) fills the admin
        slot, runs a simulation pre-flight, then sends and waits for
        confirmation.

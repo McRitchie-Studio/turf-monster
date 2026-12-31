@@ -1647,6 +1647,16 @@ module Solana
       ]
     end
 
+    # The set_username instruction data for a name: discriminator, the
+    # 32-byte name, the 32-byte folded name key. One definition, because the
+    # builders below write it and the rename relay and Solana::TxVerifier
+    # compare a signed or landed transaction against it byte for byte.
+    def set_username_instruction_data(username)
+      (Transaction.anchor_discriminator("set_username").to_s.b +
+        username_bytes32(username).b +
+        username_name_key(username).b)
+    end
+
     # Server-signed set_username for custodial users (web2).
     #
     # The wallet is WRITABLE from v0.26: it pays rent for its own name record
@@ -1657,9 +1667,7 @@ module Solana
       user_pda, _ = user_account_pda(wallet_address)
       wallet_bytes = Keypair.decode_base58(wallet_address)
 
-      data = Transaction.anchor_discriminator("set_username") +
-             username_bytes32(username) +
-             username_name_key(username)
+      data = set_username_instruction_data(username)
 
       tx = build_tx(admin)
       tx.add_signer(user_keypair)
@@ -1681,9 +1689,7 @@ module Solana
       user_pda, _ = user_account_pda(wallet_address)
       wallet_bytes = Keypair.decode_base58(wallet_address)
 
-      data = Transaction.anchor_discriminator("set_username") +
-             username_bytes32(username) +
-             username_name_key(username)
+      data = set_username_instruction_data(username)
 
       serialized = build_partial_signed(
         accounts: [
@@ -3979,16 +3985,16 @@ module Solana
       end
     end
 
-    # PRE-FLIGHT A COSIGNED WIRE THIS SERVER WILL NOT BROADCAST ITSELF.
+    # PRE-FLIGHT A COSIGNED WIRE BEFORE ITS ROW IS CLAIMED.
     #
-    # #cosign_usdc_transfer hands the house-signed cash-out wire back to a
-    # browser, which broadcasts it with `skipPreflight: true`
-    # (app/javascript/cdp_offramp_send.js). So no node pre-flights it after the
-    # house signs, and a wire that FAILS on chain still charges its fee payer —
-    # the house. The entry and contest-create cosigns simulate before they
-    # broadcast; this is that simulation for the path that does not broadcast.
-    # Cdp::OfframpSendsController#cosign calls it after cosigning and BEFORE it
-    # claims the row or renders the bytes.
+    # The house-signed cash-out wire is sent with the node's own preflight
+    # skipped (this simulation is the preflight), and a wire that FAILS on
+    # chain still charges its fee payer — the house. The entry and
+    # contest-create cosigns simulate before they broadcast; this is that
+    # simulation for the cash-out. Cdp::OfframpSendsController#cosign calls it
+    # after cosigning and BEFORE it claims the row; only then does it send the
+    # bytes, on the server (Solana::SignedRelay#broadcast). The bytes used to
+    # go back to the browser, which broadcast them itself.
     #
     # sig_verify:false + replace_recent_blockhash:true — the settings
     # #cosign_and_broadcast_entry and #simulate_and_broadcast use, and the RPC

@@ -31,13 +31,12 @@
 // tmCompleteUsernameRename below.
 //
 // NOT signOnly, AND THAT IS THE ONE REAL DIFFERENCE FROM contest_entry. A
-// contest entry is CO-SIGNED: prepare_entry leaves the admin signer slot empty
-// and the server fills it, so a wallet that broadcast it would hand Solana a
-// transaction missing a required signature. build_set_username is not like
-// that — the user is its ONLY signer, so the transaction is complete the moment
-// the wallet signs it and a wallet that broadcasts it directly is doing
-// something correct and, on a phone, faster. Declaring signOnly here would
-// force a co-signing dance that has no second signer.
+// contest entry is built with the server's fee-payer slot EMPTY and the server
+// fills it after the wallet signs, so a wallet that broadcast it would hand
+// Solana a transaction missing a required signature. build_set_username is not
+// like that: the server signs its fee-payer slot when it BUILDS the wire, so
+// the transaction is complete the moment the wallet signs it, and a wallet
+// that broadcasts it directly is doing something correct.
 //
 // THE PRICE OF THAT, and it is what tmCompleteUsernameRename is shaped around:
 // the send strategy is no longer knowable from the flow alone. walletOps
@@ -48,6 +47,18 @@
 // send-side deeplink is deprecated so Phantom falls to the latter today, but
 // Solflare and Backpack broadcast for themselves. complete() must therefore
 // handle BOTH, and does.
+//
+// THIS PAGE MAKES NO SOLANA RPC CALL. `app-broadcasts` used to mean THIS PAGE
+// sent the bytes: `new solanaWeb3.Connection(...)`, sendRawTransaction, then a
+// getSignatureStatuses poll, all against the endpoint the layout handed every
+// visitor. On mainnet that was the public cluster endpoint, which answers 403
+// to any request carrying an Origin header, so every desktop and Phantom
+// rename was signed and never sent, and a Solflare or Backpack rename landed
+// on chain while this page polled a wall for sixty seconds and never told the
+// server. The keyed provider cannot be given to a browser. So the SERVER
+// sends (accounts#relay_username) and the SERVER reads the outcome
+// (accounts#username_status), through its own provider, and this page talks
+// only to the app. `app-broadcasts` now means "the app's server broadcasts".
 (function () {
   var S = window.SolanaStudio;
   // GUARDED like every optional capability in this app: a page that did not
@@ -76,6 +87,12 @@
 // source — rename the route and both move. A literal '/account/confirm_username'
 // here would survive the rename and 404 only on a phone.
 window.tmUsernameRenameFinalizeUrl = "<%= confirm_username_account_path %>";
+
+// THE RELAY AND THE STATUS POLL, from their route helpers for the same reason.
+// Read from window at the moment of use rather than journalled: this partial
+// is in the layout, so both are on every document complete() can run on.
+window.tmUsernameRenameRelayUrl = "<%= relay_username_account_path %>";
+window.tmUsernameRenameStatusUrl = "<%= username_status_account_path %>";
 
 // THE CALLER'S LEDGER — how a handler learns whether anything upstream is still
 // alive to finish the flow.
@@ -122,64 +139,61 @@ window.tmRenameFetch = function (url, opts) {
   });
 };
 
-// AND NEITHER IS window.pollConfirmation, WHICH IS THE SAME FILE. The old
-// hook called it directly; that call was safe only because the old hook could
-// never run anywhere but the page that started the rename. Moving the confirm
-// wait into complete() moves it onto the callback document, where
-// solana_utils.js has not executed — so this is the same class of defect as
-// the authedFetch one above, discovered by asking the same question of every
-// global these handlers touch.
+// ONE POST TO THE APP, with this flow's headers and its three ways to fail.
 //
-// Delegates to the real implementation whenever it IS loaded, so the inline
-// transport keeps the polling behaviour it has today and there is only one
-// implementation to tune. The fallback is deliberately the narrow case
-// solana_utils' version reduces to for this flow: no observer, default
-// interval and ceiling. Pure fetch + JSON-RPC, no web3.js, so it is safe to
-// run during body parse.
-window.tmRenamePollConfirmation = function (rpcUrl, sig) {
-  if (typeof window.pollConfirmation === 'function') return window.pollConfirmation(rpcUrl, sig);
+// A falsy response is a 401 (see tmRenameFetch). A response the server marked
+// as an error carries `message`, which the server wrote for a person: it never
+// names which check refused a wire, and never carries an RPC URL.
+window.tmRenamePost = async function (url, ctx, body) {
+  var resp = await window.tmRenameFetch(url, {
+    method: 'POST',
+    headers: { 'X-CSRF-Token': renameCsrfToken(ctx), 'Content-Type': 'application/json', 'Accept': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  if (!resp) throw new Error('Your session expired before the new username was saved.');
 
-  var intervalMs = 1500;
-  var deadline = Date.now() + 60000;
-
-  function attempt() {
-    if (Date.now() >= deadline) {
-      return Promise.reject(new Error(
-        'Confirmation timed out after 60s (the transaction may still land — check the explorer).'
-      ));
-    }
-    return window.fetch(rpcUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        jsonrpc: '2.0', id: 1, method: 'getSignatureStatuses',
-        params: [[sig], { searchTransactionHistory: true }]
-      })
-    }).then(function (resp) {
-      return resp && resp.ok ? resp.json() : null;
-    }).then(function (out) {
-      if (out && out.error) {
-        throw new Error('getSignatureStatuses RPC error: ' + JSON.stringify(out.error));
-      }
-      var st = out && out.result && out.result.value && out.result.value[0];
-      if (st) {
-        if (st.err) throw new Error('Transaction failed on-chain: ' + JSON.stringify(st.err));
-        if (st.confirmationStatus === 'confirmed' || st.confirmationStatus === 'finalized') return st;
-      }
-      return new Promise(function (r) { setTimeout(r, intervalMs); }).then(attempt);
-    });
+  var data = await resp.json().catch(function () { return {}; });
+  if (resp.ok === false || (data && data.status) === 'error') {
+    throw new Error((data && data.message) || "Couldn't complete the step.");
   }
-  return attempt();
+  return data || {};
 };
 
-// THE RPC ENDPOINT, read from the DOM at the moment it is used rather than
-// journalled. data-solana-rpc-url is on <body> in layouts/application, so it is
-// present on BOTH documents this flow runs across and re-reading it costs
-// nothing. Journalling it instead would have written a URL into localStorage
-// for ten minutes to answer a question the page can always answer itself.
-function renameRpcUrl() {
-  return (document.body && document.body.dataset && document.body.dataset.solanaRpcUrl) || '';
-}
+// THE CONFIRMATION WAIT — the server reads the chain, this page asks the server.
+//
+// THREE TERMINAL STATES, and the page says which: `confirmed` resolves with the
+// signature; `failed` (it landed with an error, or the program refused it) and
+// `expired` (it never landed and its blockhash no longer can) reject with the
+// server's sentence. `pending` asks again.
+//
+// THE DEADLINE IS NOT A FAILURE, AND THE COPY MUST NOT SAY IT IS. The old
+// in-page poll ended "check the explorer", because nothing else would ever
+// finish the rename. Something does now: the server reconciles every open
+// rename on a schedule (Usernames::RenameReconcileJob), so one that lands
+// after this page stops waiting is still written. The user is told that, and
+// told not to retry.
+//
+// Pure fetch, no web3.js and no importmap module, so it is safe on the
+// callback document during body parse.
+window.tmRenameAwaitConfirmation = async function (ctx, first) {
+  var intervalMs = window.tmRenamePollIntervalMs || 2000;
+  var deadline = Date.now() + (window.tmRenamePollLimitMs || 90000);
+  var answer = first || {};
+
+  for (;;) {
+    if (answer.state === 'confirmed') return answer.signature;
+    if (answer.state === 'failed' || answer.state === 'expired') {
+      throw new Error(answer.message || 'The rename did not go through. Please try again.');
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(
+        'Your rename is still confirming on Solana. Your new name will appear once it lands, so there is no need to try again.'
+      );
+    }
+    await new Promise(function (resolve) { setTimeout(resolve, intervalMs); });
+    answer = await window.tmRenamePost(window.tmUsernameRenameStatusUrl, ctx, { token: ctx.token });
+  }
+};
 
 // THE CSRF TOKEN — THIS DOCUMENT'S OWN FIRST, THE CALLER'S AS A FALLBACK.
 //
@@ -224,12 +238,13 @@ window.tmPrepareUsernameRename = async function (ctx) {
   return { transaction: window.SolanaStudio.walletTransport.base58.encode(bytes) };
 };
 
-// Complete: get the signed transaction onto the chain, wait for it, and — when
-// nothing upstream is left alive — finish the engine's half of the flow too.
+// Complete: hand what the wallet returned to the server, wait for the server's
+// word on it, and — when nothing upstream is left alive — finish the engine's
+// half of the flow too.
 window.tmCompleteUsernameRename = async function (ctx, result, state) {
   var caller = window.tmUsernameRenameCaller;
   var onProgress = (caller && caller.onProgress) || function () {};
-  var sig;
+  var relay;
 
   // BOTH SEND STRATEGIES, and the branch is on what walletOps DECLARES rather
   // than on which field happens to be populated. `sendStrategy` is the gem's
@@ -237,29 +252,30 @@ window.tmCompleteUsernameRename = async function (ctx, result, state) {
   // sniffing for a signature instead would read a redirect signTransaction
   // response that happened to carry one as a broadcast that never occurred.
   if (result && result.sendStrategy === 'wallet-broadcasts') {
-    // The wallet already put this on the chain. There is nothing to send, and
-    // trying to send it again would be a duplicate-signature error where the
-    // honest answer is already in hand.
-    sig = result.signature;
-    if (!sig) {
+    // The wallet already put this on the chain. The server is told so it can
+    // track it; it sends nothing. It also checks the signature is the one this
+    // rename was built with, which is the only one the wallet can truthfully
+    // report.
+    if (!result.signature) {
       throw new Error('Your wallet reported that it broadcast the rename but did not return a signature.');
     }
-    onProgress('Confirming…');
+    relay = { token: ctx.token, signature: result.signature };
   } else {
-    // We hold signed wire bytes and the broadcast is ours. This is every
-    // desktop rename (runInline always answers app-broadcasts) and every
+    // We hold signed wire bytes and the broadcast is the SERVER's. This is
+    // every desktop rename (runInline always answers app-broadcasts) and every
     // Phantom mobile rename (its send-side deeplink is deprecated, so
-    // signingHop falls through to signTransaction).
+    // signingHop falls through to signTransaction). The bytes go up exactly as
+    // the wallet returned them, base58; the server checks they are this
+    // account's rename, to this name, before it sends them.
     if (!result || !result.signedTransaction) {
       throw new Error('The wallet did not return a signed transaction, so the rename could not be broadcast.');
     }
-    var signed = window.SolanaStudio.walletTransport.base58.decode(result.signedTransaction);
-    onProgress('Confirming…');
-    var conn = new solanaWeb3.Connection(renameRpcUrl(), 'confirmed');
-    sig = await conn.sendRawTransaction(signed, { skipPreflight: true, maxRetries: 3 });
+    relay = { token: ctx.token, signed_tx: result.signedTransaction, encoding: 'base58' };
   }
 
-  await window.tmRenamePollConfirmation(renameRpcUrl(), sig);
+  onProgress('Confirming…');
+  var sent = await window.tmRenamePost(window.tmUsernameRenameRelayUrl, ctx, relay);
+  var sig = await window.tmRenameAwaitConfirmation(ctx, sent);
 
   // THE ENGINE'S HALF, run here ONLY when the engine cannot run it. See the
   // tmUsernameRenameCaller note above: on the inline transport the leveling
@@ -268,14 +284,7 @@ window.tmCompleteUsernameRename = async function (ctx, result, state) {
   // it here as well would confirm the same rename twice.
   if (caller) return { proof: sig };
 
-  var resp = await window.tmRenameFetch(ctx.finalizeUrl, {
-    method: 'POST',
-    headers: { 'X-CSRF-Token': renameCsrfToken(ctx), 'Content-Type': 'application/json', 'Accept': 'application/json' },
-    body: JSON.stringify({ token: ctx.token, proof: sig })
-  });
-  if (!resp) throw new Error('Your session expired before the new username was saved.');
-
-  var data = await resp.json();
+  var data = await window.tmRenamePost(ctx.finalizeUrl, ctx, { token: ctx.token, proof: sig });
   if ((data && data.status) !== 'saved') {
     throw new Error((data && data.message) || "Couldn't complete the step.");
   }

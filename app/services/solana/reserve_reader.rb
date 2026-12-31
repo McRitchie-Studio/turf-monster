@@ -20,7 +20,16 @@ module Solana
   #
   #   :ok          both accounts read and checked
   #   :missing     the cluster answered that the Contest account is not there
-  #   :unreadable  no trustworthy answer (RPC error, wrong owner, wrong shape)
+  #   :unreadable  no trustworthy answer (RPC error, wrong owner, wrong shape,
+  #                or a Contest account that is not this contest's)
+  #
+  # A read with NO :ok row is :unavailable, whatever the other rows say. When
+  # every listed Contest account reads null, the likeliest cause is that the
+  # read went to the wrong place (another cluster, a provider serving stale
+  # state), and the honest totals of zero accounts are $0.00 held against
+  # $0.00 owed: "Solvent". That banner would be a wrong number, so it is never
+  # shown. One :missing row beside :ok rows is still a plain fact about that
+  # one contest and leaves the read :ok.
   #
   # Inside an :ok row, `pool_present: false` is the cluster saying the
   # prize-pool account does not exist. That IS an empty pool, stated by the
@@ -36,6 +45,16 @@ module Solana
     # accounts always ride the same call.
     BATCH = 100
     COMMITMENT = "confirmed".freeze
+    # ONE READER AT A TIME on a cold cache. Eight page loads that arrive
+    # together all miss the cache; without this each one calls the provider.
+    # The first takes the lock and reads; the rest wait for its answer and
+    # serve it. The lock outlives the longest read (every slice at its
+    # timeout would be longer than a page should wait anyway), and a waiter
+    # that gets no answer inside LOCK_WAIT reads for itself: a lost lock
+    # holder must never leave the page with nothing.
+    READ_LOCK_FOR = 30.seconds
+    LOCK_WAIT = READ_TIMEOUT + 2
+    LOCK_POLL = 0.1
     # One ErrorLog per window, however many reads fail inside it.
     ERROR_LOG_EVERY = 10.minutes
 
@@ -68,10 +87,11 @@ module Solana
       "#{CACHE_PREFIX}/#{Config::NETWORK}/#{Digest::SHA256.hexdigest(addresses.join(','))[0, 32]}"
     end
 
-    def initialize(client: nil, cache: Rails.cache, clock: -> { Time.current })
+    def initialize(client: nil, cache: Rails.cache, clock: -> { Time.current }, sleeper: ->(seconds) { sleep(seconds) })
       @client = client
       @cache = cache
       @clock = clock
+      @sleeper = sleeper
     end
 
     # The cached answer when one is fresh, else a new read. Never raises.
@@ -82,9 +102,19 @@ module Solana
       cached = @cache.read(key)
       return ReserveSnapshot.from_h(cached) if cached.is_a?(Hash)
 
-      fresh = read(targets)
-      @cache.write(key, fresh.to_h, expires_in: fresh.complete? ? FRESH_FOR : FAILURE_HOLD)
-      fresh
+      lock = "#{key}/reading"
+      unless @cache.write(lock, true, unless_exist: true, expires_in: READ_LOCK_FOR)
+        answered = await_reader(key)
+        return answered if answered
+      end
+
+      begin
+        fresh = read(targets)
+        @cache.write(key, fresh.to_h, expires_in: fresh.complete? ? FRESH_FOR : FAILURE_HOLD)
+        fresh
+      ensure
+        @cache.delete(lock)
+      end
     end
 
     # One uncached read of the chain. Never raises.
@@ -99,11 +129,16 @@ module Solana
         slice.each { |t| rows[t.contest_pda] = unreadable("The chain could not be read.") }
       end
 
-      status = if rows.values.all? { |row| row[:state] == :unreadable } then :unavailable
-      elsif rows.values.any? { |row| row[:state] == :unreadable } then :partial
+      unreadable = rows.values.count { |row| row[:state] == :unreadable }
+      status = if rows.values.none? { |row| row[:state] == :ok } then :unavailable
+      elsif unreadable.positive? then :partial
       else :ok
       end
-      report(errors.first || Unreadable.new("#{rows.values.count { |r| r[:state] == :unreadable }} account(s) unreadable")) unless status == :ok
+      unless status == :ok
+        report(errors.first || Unreadable.new(
+          unreadable.zero? ? "none of #{rows.length} listed Contest account(s) was found" : "#{unreadable} account(s) unreadable"
+        ))
+      end
 
       @cache.write(LAST_GOOD_KEY, now, expires_in: LAST_GOOD_KEPT) if status == :ok
       ReserveSnapshot.new(status: status, rows: rows, read_at: now,
@@ -114,6 +149,18 @@ module Solana
 
     def client
       @client ||= Config.client
+    end
+
+    # Another request holds the read. Its answer, or nil when none came.
+    def await_reader(key)
+      waited = 0.0
+      while waited < LOCK_WAIT
+        @sleeper.call(LOCK_POLL)
+        waited += LOCK_POLL
+        cached = @cache.read(key)
+        return ReserveSnapshot.from_h(cached) if cached.is_a?(Hash)
+      end
+      nil
     end
 
     def read_slice(slice)
@@ -150,6 +197,17 @@ module Solana
       data = account_data(value, owner: Config::PROGRAM_ID)
       raise Unreadable, "not a Contest account" unless data.byteslice(0, 8) == CONTEST_DISCRIMINATOR
       raise Unreadable, "Contest account is #{data.bytesize} bytes, too short to decode" if data.bytesize < CONTEST_MIN_LEN
+
+      # THE ADDRESS AND THE POOL ARE TIED HERE. The Contest address comes
+      # from the database (contests.onchain_contest_id) and the prize-pool
+      # address is derived from the slug. Nothing else makes them the same
+      # contest: a row pointing at another contest's account would show that
+      # contest's prize beside this contest's pool. The account stores its own
+      # id, sha256(slug), in its first field, and the pool's seed is that same
+      # hash, so one comparison ties all three.
+      unless data.byteslice(8, 32) == Digest::SHA256.digest(target.slug.to_s)
+        raise Unreadable, "Contest account belongs to another contest"
+      end
 
       decoded = Vault.decode_contest(data, target.contest_pda)
       raise Unreadable, "unknown contest status" if decoded[:status] == "Unknown"
