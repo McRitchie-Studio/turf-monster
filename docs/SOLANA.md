@@ -1214,6 +1214,10 @@ query param, so every page load shipped the credential to every browser. The
 `solana:health` / `solana:preflight` rakes had redacted the same constant before
 printing it to a terminal since launch; the DOM was the one place that did not.
 
+**`/proof-of-reserves` left this list on 2026-12-30.** It no longer reads from
+the browser, so it hands the browser no endpoint at all. The server reads the
+accounts (`Solana::ReserveReader`, below) and the page renders the figures.
+
 Redacting the CONSTANT is not the whole job. `Solana::Client::InsecureRpcUrlError`
 and `URI::InvalidURIError` both embed the entire credentialed endpoint in their own
 `.message` (the gem interpolates `@rpc_url.inspect`), so an exception printed or
@@ -1248,9 +1252,33 @@ setting `SOLANA_PUBLIC_RPC_URL`; a false negative publishes a key.
 **Operational note.** On mainnet, leaving `SOLANA_PUBLIC_RPC_URL` unset is
 *safe* but *slow*: the browser drops to `https://api.mainnet-beta.solana.com`,
 which rate-limits aggressively and is on the path for Phantom transaction
-submission, `getSignatureStatuses` polling, and the proof-of-reserves balance
-reads. Set it to a provider key that is safe to publish — a domain-restricted
-key or a public-tier key — and treat it as public from the moment it is set.
+submission and `getSignatureStatuses` polling. Set it to a provider key that is
+safe to publish — a domain-restricted key or a public-tier key — and treat it as
+public from the moment it is set.
+
+**Proof of reserves reads on the server.** Measured 2026-12-30:
+`api.mainnet-beta.solana.com` answers 403 to any request that carries an
+`Origin` header, which is every browser request, so the page's nine browser
+reads all failed and no visitor saw a balance. `/proof-of-reserves` now reads
+through `Solana::ReserveReader`:
+
+- One `getMultipleAccounts` call covers every listed contest's Contest PDA and
+  prize-pool token account, through `Solana::Config.client` (`SOLANA_RPC_URL`).
+  Read-only: no key, no signature, no transaction.
+- The answer is cached 45 seconds (`FRESH_FOR`) in `Rails.cache`, so the
+  provider sees about one call per window whatever the traffic. A failed read
+  is held 15 seconds (`FAILURE_HOLD`). The `proof_of_reserves/ip` throttle caps one IP on a cold
+  window. A Redis outage turns off both (they share it); every load then reads the chain.
+- It checks before it trusts: the program owns the Contest account, the
+  discriminator is `Contest`, the pool is a 165-byte SPL token account of
+  `USDC_MINT`. Anything else is `:unreadable`.
+- A read that fails is never a zero. The page shows "Balance unavailable" with
+  the time of the last good read, shows no total unless every contest was
+  read, and keeps the Solana Explorer links in every state. A prize-pool
+  account the cluster says does not exist is a real answer and reads $0.00,
+  labelled as absent.
+- Failures log `[proof-of-reserves] read failed` with the provider URL
+  redacted, and one `ErrorLog` per 10 minutes.
 
 **Not checked:** that the browser endpoint names the same *cluster* as
 `SOLANA_RPC_URL`. Verifying that needs a genesis-hash round trip, which belongs

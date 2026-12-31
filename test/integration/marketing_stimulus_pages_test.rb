@@ -102,41 +102,4 @@ class MarketingStimulusPagesTest < ActionDispatch::IntegrationTest
       assert_equal swatch["data-hex"], swatch.at_css('[data-swatch-copy-target="tip"][hidden]').text
     end
   end
-
-  test "proof of reserves renders its contests and the loading state, Refresh disabled" do
-    contest = contests(:one)
-    contest.update_columns(onchain_contest_id: "4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T",
-                           onchain_tx_signature: "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW")
-    get proof_of_reserves_path
-    root = root_for("proof-of-reserves")
-
-    assert_no_alpine root
-    assert_equal Solana::Config.public_rpc_url, root["data-proof-of-reserves-rpc-url-value"]
-    assert_equal "text-danger-ink", root.at_css('[data-proof-of-reserves-target="label"]')["data-warn-class"]
-
-    button = root.at_css('button[data-proof-of-reserves-target="refresh"]')
-    assert button.key?("disabled")
-    assert root.at_css('[data-proof-of-reserves-target="idle"][hidden]')
-    assert root.at_css('[data-proof-of-reserves-target="busy"]:not([hidden])')
-    assert_equal "Checking…", root.at_css('[data-proof-of-reserves-target="label"]').text.strip
-    assert root.at_css('[data-proof-of-reserves-target="bannerError"][hidden][role="status"]')
-
-    row = root.at_css(%([data-proof-of-reserves-target="row"][data-contest-pda="#{contest.onchain_contest_id}"]))
-    assert row, "the listed on-chain contest has no row"
-    assert row["data-prize-pool-pda"].present?
-    assert_equal "Loading…", row.at_css('[data-field="status"]').text.strip
-    assert row.at_css('[data-field="loading"]:not([hidden])')
-    assert row.at_css('[data-field="decoded"][hidden]')
-    assert row.at_css('[data-field="error"][hidden]')
-    assert row.at_css(%(a[href="https://explorer.solana.com/tx/#{contest.onchain_tx_signature}?cluster=#{Solana::Config::NETWORK}"])) unless Solana::Config::NETWORK == "mainnet-beta"
-    assert_equal "4Nd1…DB4T", row.at_css(%(a[href*="#{contest.onchain_contest_id}"] .font-mono > span)).text
-    assert root.at_css('template[data-proof-of-reserves-target="payout"]')
-  end
-
-  test "proof of reserves with no on-chain contest says so" do
-    get proof_of_reserves_path
-    assert_response :success
-    assert_includes response.body, "No on-chain contests right now."
-    assert_empty css_select('[data-proof-of-reserves-target="row"]')
-  end
 end

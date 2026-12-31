@@ -3,21 +3,27 @@
 
 <%
   cfg = @page_config
+  reserves = @reserves
   explorer = lambda do |kind, value|
     "https://explorer.solana.com/#{kind}/#{value}#{cfg[:network] == 'mainnet-beta' ? '' : "?cluster=#{cfg[:network]}"}"
   end
   short_pubkey = ->(key) { key.present? ? "#{key[0, 4]}…#{key[-4..]}" : "" }
+  # Amounts stay integer base units until this one conversion for display.
+  usd = ->(base_units) { number_to_currency(Solana::Config.base_units_to_dollars(base_units)) }
+  stamp = lambda do |time|
+    tag.time(time.utc.strftime("%b %-d, %Y %H:%M:%S UTC"), datetime: time.utc.iso8601)
+  end
   contests = cfg[:contests]
+  solvency = reserves.solvency
+  cache_seconds = Solana::ReserveReader::FRESH_FOR.to_i
 %>
-<%# The proof-of-reserves controller reads the chain from the browser and
-    fills the banner and each contest's row. The server renders what is known
-    without the chain (the config, the links) and the loading state: Refresh
-    disabled and every row "Loading…", because connect starts a refresh. An
-    element whose colour follows a state carries each state's classes as
-    data-<state>-class, and the controller puts exactly one set on. %>
-<div class="max-w-4xl mx-auto py-8 px-2" data-test="proof-of-reserves"
-     data-studio-controller="proof-of-reserves"
-     data-proof-of-reserves-rpc-url-value="<%= cfg[:rpc_url] %>">
+<%# The SERVER read the chain before this rendered (Solana::ReserveReader), so
+    every figure below is already in the response: the browser makes no RPC
+    call and is handed no RPC endpoint. A read that failed is shown as
+    "Balance unavailable" with the time of the last good read, never as a
+    zero. The Explorer links render in every state, so a visitor can check the
+    accounts on chain whatever this page says. %>
+<div class="max-w-4xl mx-auto py-8 px-2" data-test="proof-of-reserves" data-reserves-status="<%= reserves.status %>">
 
   <!-- ========== HERO ========== -->
   <section class="text-center mb-10">
@@ -30,51 +36,67 @@
       Proof of <span class="text-primary">Reserves</span>
     </h1>
     <p class="text-secondary text-lg max-w-xl mx-auto">
-      Every contest's prize pool is held in a USDC vault on Solana. This page reads the program's accounts
-      <span class="text-heading font-semibold">directly from your browser</span> — no Turf Monster server in the middle.
+      Every contest's prize pool is held in a USDC vault on Solana. This page shows what the program's accounts hold,
+      and every account links to Solana Explorer so you can
+      <span class="text-heading font-semibold">check each figure on chain yourself</span>.
     </p>
   </section>
 
   <!-- ========== SOLVENCY BANNER ========== -->
   <section class="mb-10">
-    <div class="card border-2 p-6 shadow-lg border-subtle" data-proof-of-reserves-target="card"
-         data-ok-class="border-mint/60 shadow-mint/10" data-warn-class="border-red-500/60 shadow-red-500/10" data-muted-class="border-subtle">
+    <% card_tone = { solvent: "border-mint/60 shadow-mint/10", short: "border-red-500/60 shadow-red-500/10", unknown: "border-subtle" }.fetch(solvency) %>
+    <div class="card border-2 p-6 shadow-lg <%= card_tone %>" data-test="reserves-banner">
       <div class="flex items-start justify-between gap-4 flex-wrap">
         <div>
           <p class="text-xs uppercase tracking-widest text-muted mb-2">Vault solvency</p>
-          <p class="text-3xl md:text-4xl font-extrabold text-heading" data-proof-of-reserves-target="label"
-             data-ok-class="text-mint" data-warn-class="text-danger-ink" data-muted-class="text-heading">Checking…</p>
+          <% if solvency == :solvent %>
+            <p class="text-3xl md:text-4xl font-extrabold text-mint" data-field="solvency">Solvent</p>
+          <% elsif solvency == :short %>
+            <p class="text-3xl md:text-4xl font-extrabold text-danger-ink" data-field="solvency">Undercollateralized</p>
+          <% else %>
+            <p class="text-3xl md:text-4xl font-extrabold text-heading" data-field="solvency">Balance unavailable</p>
+          <% end %>
         </div>
-        <button type="button" class="btn btn-secondary text-sm" disabled
-                data-proof-of-reserves-target="refresh" data-studio-action="proof-of-reserves#refresh">
-          <span data-proof-of-reserves-target="idle" hidden>Refresh</span>
-          <span data-proof-of-reserves-target="busy">Refreshing…</span>
-        </button>
+        <%= link_to "Refresh", proof_of_reserves_path, class: "btn btn-secondary text-sm", data: { test: "reserves-refresh" } %>
       </div>
 
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-6">
         <div class="bg-surface-alt rounded-xl p-4 border border-subtle">
           <p class="text-xs text-muted uppercase tracking-wider mb-1">USDC reserves (on-chain prize pools)</p>
-          <p class="font-mono text-2xl text-heading" data-proof-of-reserves-target="reserves">—</p>
+          <p class="font-mono text-2xl text-heading" data-field="reserves"><%= reserves.complete? ? usd.call(reserves.reserves_base_units) : "Unavailable" %></p>
           <p class="text-xs text-muted mt-1">Summed across every open &amp; locked contest's prize-pool account</p>
         </div>
         <div class="bg-surface-alt rounded-xl p-4 border border-subtle">
           <p class="text-xs text-muted uppercase tracking-wider mb-1">Guaranteed prizes owed</p>
-          <p class="font-mono text-2xl text-heading" data-proof-of-reserves-target="obligations">—</p>
-          <p class="text-xs text-muted mt-1">Across all open & locked contests</p>
+          <p class="font-mono text-2xl text-heading" data-field="obligations"><%= reserves.complete? ? usd.call(reserves.obligations_base_units) : "Unavailable" %></p>
+          <p class="text-xs text-muted mt-1">Across all open &amp; locked contests</p>
         </div>
       </div>
 
-      <p class="text-xs text-muted mt-4" data-proof-of-reserves-target="fetched" hidden>
-        Last refreshed <span data-proof-of-reserves-target="fetchedAt"></span>
-      </p>
-      <%# POLITE, NOT ASSERTIVE. refresh() runs from init() as well as from the
-          Refresh button, so this paragraph can fill while someone is still
-          reading the page they just opened. role=status queues the sentence for
-          the next pause instead of interrupting; the failure is informational
-          and blocks nothing. Guard: test/views/error_live_regions_test.rb %>
-      <p class="text-xs text-danger-ink mt-4" data-proof-of-reserves-target="bannerError" hidden
-         role="status" aria-live="polite" aria-atomic="true"></p>
+      <% if reserves.complete? %>
+        <p class="text-xs text-muted mt-4" data-field="readAt">
+          Read from chain <%= stamp.call(reserves.read_at) %>. A read is reused for up to <%= cache_seconds %> seconds.
+        </p>
+      <% else %>
+        <%# Rendered with the page, so it is content, not a live update. %>
+        <p class="text-sm text-danger-ink mt-4" data-field="unavailable">
+          <% if reserves.status == :partial %>
+            <%= reserves.unreadable_count %> of <%= contests.size %> contests could not be read from chain <%= stamp.call(reserves.read_at) %>,
+            so no total is shown. A total that leaves a contest out would be a wrong number.
+          <% else %>
+            The chain could not be read <%= stamp.call(reserves.read_at) %>, so no balance is shown.
+            This does not mean the reserves are empty.
+          <% end %>
+          <span data-field="lastGood">
+            <% if reserves.last_good_at %>
+              Last good read: <%= stamp.call(reserves.last_good_at) %>.
+            <% else %>
+              No good read is on record.
+            <% end %>
+          </span>
+          Use the Solana Explorer links below to check each account now.
+        </p>
+      <% end %>
     </div>
   </section>
 
@@ -100,10 +122,11 @@
         </div>
       </div>
       <p class="text-muted text-xs mt-5 leading-relaxed">
-        Your browser opens an RPC connection to <span class="font-mono text-secondary" data-test="proof-of-reserves-rpc-url"><%= cfg[:rpc_url] %></span>,
-        reads each Contest PDA (seeds: <span class="font-mono text-secondary">[b"contest", sha256(slug)]</span>)
-        and Borsh-decodes its prizes, entry count, and status, then reads that contest's prize-pool
-        token account balance directly. The reserves figure above is the sum of those balances.
+        Turf Monster's server reads each Contest PDA (seeds: <span class="font-mono text-secondary">[b"contest", sha256(slug)]</span>)
+        and that contest's prize-pool token account from a Solana RPC node, in one call. It checks that the program owns
+        the Contest account and that the pool is a USDC token account, Borsh-decodes the prizes, entry count and status,
+        and reads the pool's balance. The reserves figure above is the sum of those balances. You do not have to trust
+        that read: each contest below links its Contest account and its prize pool on Solana Explorer.
       </p>
     </div>
   </section>
@@ -113,7 +136,7 @@
     <p class="text-primary font-mono text-sm mb-2">Contests on-chain</p>
     <p class="text-secondary text-base mb-5">
       <%= contests.size %> active contest<%= "s" unless contests.size == 1 %>.
-      Each card shows the prize pool USDC currently reserved by the program, alongside Solana Explorer links for the contest, creator, admin, and create transaction.
+      Each card shows the prize pool USDC currently reserved by the program, alongside Solana Explorer links for the contest account, its prize pool, and the create transaction.
     </p>
 
     <% if contests.empty? %>
@@ -122,106 +145,136 @@
       </div>
     <% end %>
 
-    <%# One payout chip, cloned per payout and filled with textContent. %>
-    <template data-proof-of-reserves-target="payout">
-      <div class="bg-surface-alt rounded-lg px-3 py-1.5 border border-subtle text-xs">
-        <span class="text-muted" data-field="place"></span>
-        <span class="font-mono text-heading font-semibold ml-1" data-field="amount"></span>
-      </div>
-    </template>
-
     <div class="space-y-4">
       <% contests.each do |c| %>
-        <div class="card border border-subtle p-5" data-proof-of-reserves-target="row"
+        <%
+          row = reserves.row(c[:contest_pda])
+          onchain = row[:contest]
+          owing = onchain && Solana::ReserveReader::OWING_STATUSES.include?(onchain[:status])
+          pill, pill_tone =
+            case row[:state]
+            when :ok
+              [ onchain[:status],
+                { "Open" => "bg-mint/20 text-mint border border-mint/30",
+                  "Locked" => "bg-violet/20 text-violet-ink border border-violet/30" }.fetch(onchain[:status], "bg-muted/20 text-muted border border-subtle") ]
+            when :missing then [ "Not found", "bg-muted/20 text-muted border border-subtle" ]
+            else [ "Unavailable", "bg-muted/20 text-muted border border-subtle" ]
+            end
+        %>
+        <div class="card border border-subtle p-5" data-test="reserves-row" data-state="<%= row[:state] %>"
              data-contest-pda="<%= c[:contest_pda] %>" data-prize-pool-pda="<%= c[:prize_pool_pda] %>">
           <!-- Header row -->
           <div class="flex items-start justify-between gap-4 flex-wrap mb-5">
             <div class="flex-1 min-w-0">
               <p class="text-heading font-bold text-lg truncate"><%= c[:name] %></p>
-              <p class="text-muted text-xs mt-0.5" data-field="season" hidden>
-                Season <span class="font-mono" data-field="seasonId"></span>
-              </p>
+              <% if onchain %>
+                <p class="text-muted text-xs mt-0.5">
+                  Season <span class="font-mono" data-field="seasonId"><%= onchain[:season_id] %></span>
+                </p>
+              <% end %>
             </div>
-            <span class="text-xs font-bold uppercase tracking-wider px-2.5 py-1 rounded-full bg-muted/20 text-muted border border-subtle"
-                  data-field="status" data-ok-class="bg-mint/20 text-mint border border-mint/30"
-                  data-warn-class="bg-violet/20 text-violet-ink border border-violet/30"
-                  data-muted-class="bg-muted/20 text-muted border border-subtle">Loading…</span>
+            <span class="text-xs font-bold uppercase tracking-wider px-2.5 py-1 rounded-full <%= pill_tone %>"
+                  data-field="status"><%= pill %></span>
           </div>
 
-          <!-- Loading state -->
-          <div class="text-muted text-sm font-mono" data-field="loading">Reading account…</div>
-
-          <!-- Error state -->
-          <div class="text-danger-ink text-sm" data-field="error" hidden></div>
-
-          <!-- Decoded state -->
-          <div data-field="decoded" hidden>
+          <% if row[:state] == :unreadable %>
+            <!-- Unavailable state: no number, and when one was last read. -->
+            <div class="mb-5" data-field="unavailable">
+              <p class="text-danger-ink text-sm font-semibold">Balance unavailable</p>
+              <p class="text-secondary text-sm mt-1">
+                <%= row[:reason] %> This is not a zero balance.
+                <% if reserves.last_good_at %>
+                  Last good read: <%= stamp.call(reserves.last_good_at) %>.
+                <% else %>
+                  No good read is on record.
+                <% end %>
+              </p>
+            </div>
+          <% elsif row[:state] == :missing %>
+            <div class="text-secondary text-sm mb-5" data-field="missing"><%= row[:reason] %></div>
+          <% else %>
             <!-- Headline stats -->
-            <div class="grid grid-cols-2 md:grid-cols-4 gap-3 text-sm mb-5">
+            <div class="grid grid-cols-2 md:grid-cols-4 gap-3 text-sm mb-5" data-field="decoded">
               <div class="bg-surface-alt rounded-lg p-3 border border-mint/30">
                 <p class="text-xs text-muted uppercase tracking-wider mb-1">Prize pool on-chain</p>
                 <div class="flex items-center gap-1.5">
                   <img src="/usdc-mark.svg" alt="USDC" class="w-5 h-5 flex-shrink-0">
-                  <p class="font-mono text-mint text-lg font-bold" data-field="prizePool"></p>
+                  <p class="font-mono text-mint text-lg font-bold" data-field="prizePool"><%= usd.call(row[:pool_base_units]) %></p>
                 </div>
-                <p class="text-xs mt-0.5 text-muted" data-field="poolNote"
-                   data-covered-class="text-muted" data-short-class="text-danger-ink"></p>
+                <% if !owing %>
+                  <p class="text-xs mt-0.5 text-muted" data-field="poolNote"><%= onchain[:status] %>: no prize is owed from this pool</p>
+                <% elsif !row[:pool_present] %>
+                  <p class="text-xs mt-0.5 text-danger-ink" data-field="poolNote">No prize-pool account on chain</p>
+                <% elsif reserves.covered?(c[:contest_pda]) %>
+                  <p class="text-xs mt-0.5 text-muted" data-field="poolNote">Funds the guaranteed prize</p>
+                <% else %>
+                  <p class="text-xs mt-0.5 text-danger-ink" data-field="poolNote">Short of guaranteed prize</p>
+                <% end %>
               </div>
               <div class="bg-surface-alt rounded-lg p-3 border border-subtle">
                 <p class="text-xs text-muted uppercase tracking-wider mb-1">Guaranteed prize</p>
-                <p class="font-mono text-primary text-lg font-bold" data-field="prizes"></p>
+                <p class="font-mono text-primary text-lg font-bold" data-field="prizes"><%= usd.call(onchain[:prize_base_units]) %></p>
               </div>
               <div class="bg-surface-alt rounded-lg p-3 border border-subtle">
                 <p class="text-xs text-muted uppercase tracking-wider mb-1">Entries</p>
                 <p class="font-mono text-heading text-lg font-bold">
-                  <span data-field="currentEntries"></span>
+                  <span data-field="currentEntries"><%= onchain[:current_entries] %></span>
                   <span class="text-muted">/</span>
-                  <span data-field="maxEntries"></span>
+                  <span data-field="maxEntries"><%= onchain[:max_entries] %></span>
                 </p>
               </div>
               <div class="bg-surface-alt rounded-lg p-3 border border-subtle">
                 <p class="text-xs text-muted uppercase tracking-wider mb-1">Entry fee</p>
-                <p class="font-mono text-heading text-lg font-bold" data-field="entryFee"></p>
+                <p class="font-mono text-heading text-lg font-bold" data-field="entryFee"><%= usd.call(onchain[:entry_fee_base_units]) %></p>
               </div>
             </div>
 
-            <!-- Payout breakdown -->
-            <div class="mb-5" data-field="payouts" hidden>
-              <p class="text-xs text-muted uppercase tracking-wider mb-2">Payouts</p>
-              <div class="flex flex-wrap gap-2" data-field="payoutList"></div>
-            </div>
-
-            <!-- Solana links -->
-            <div>
-              <p class="text-xs text-muted uppercase tracking-wider mb-2">On-chain</p>
-              <div class="grid grid-cols-1 md:grid-cols-2 gap-1.5 text-xs">
-                <a href="<%= explorer.call("address", c[:contest_pda]) %>" target="_blank" rel="noopener"
-                   class="flex items-center justify-between bg-surface-alt rounded px-3 py-2 border border-subtle hover:border-violet/50 group">
-                  <span class="text-muted">Contest PDA</span>
-                  <span class="font-mono text-violet-ink group-hover:underline inline-flex items-center gap-1.5">
-                    <span><%= short_pubkey.call(c[:contest_pda]) %></span>
-                    <img src="/solana-mark.svg" alt="" class="w-3 h-3">
-                  </span>
-                </a>
-                <a href="<%= explorer.call("address", c[:prize_pool_pda]) %>" target="_blank" rel="noopener"
-                   class="flex items-center justify-between bg-surface-alt rounded px-3 py-2 border border-subtle hover:border-violet/50 group">
-                  <span class="text-muted">Prize pool</span>
-                  <span class="font-mono text-violet-ink group-hover:underline inline-flex items-center gap-1.5">
-                    <span><%= short_pubkey.call(c[:prize_pool_pda]) %></span>
-                    <img src="/solana-mark.svg" alt="" class="w-3 h-3">
-                  </span>
-                </a>
-                <% if c[:create_tx_signature].present? %>
-                  <a href="<%= explorer.call("tx", c[:create_tx_signature]) %>" target="_blank" rel="noopener"
-                     class="flex items-center justify-between bg-surface-alt rounded px-3 py-2 border border-subtle hover:border-violet/50 group">
-                    <span class="text-muted">Created <span><%= c[:created_label] %></span></span>
-                    <span class="font-mono text-violet-ink group-hover:underline inline-flex items-center gap-1.5">
-                      <span><%= short_pubkey.call(c[:create_tx_signature]) %></span>
-                      <img src="/solana-mark.svg" alt="" class="w-3 h-3">
-                    </span>
-                  </a>
-                <% end %>
+            <% if onchain[:payout_base_units].any? %>
+              <!-- Payout breakdown -->
+              <div class="mb-5">
+                <p class="text-xs text-muted uppercase tracking-wider mb-2">Payouts</p>
+                <div class="flex flex-wrap gap-2" data-field="payoutList">
+                  <% onchain[:payout_base_units].each_with_index do |amount, index| %>
+                    <div class="bg-surface-alt rounded-lg px-3 py-1.5 border border-subtle text-xs">
+                      <span class="text-muted"><%= (index + 1).ordinalize %></span>
+                      <span class="font-mono text-heading font-semibold ml-1"><%= usd.call(amount) %></span>
+                    </div>
+                  <% end %>
+                </div>
               </div>
+            <% end %>
+          <% end %>
+
+          <!-- Solana links: in every state, so the chain can be checked whatever this page shows. -->
+          <div data-field="links">
+            <p class="text-xs text-muted uppercase tracking-wider mb-2">Check on chain</p>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-1.5 text-xs">
+              <a href="<%= explorer.call("address", c[:contest_pda]) %>" target="_blank" rel="noopener"
+                 class="flex items-center justify-between bg-surface-alt rounded px-3 py-2 border border-subtle hover:border-violet/50 group">
+                <span class="text-muted">Contest PDA</span>
+                <span class="font-mono text-violet-ink group-hover:underline inline-flex items-center gap-1.5">
+                  <span><%= short_pubkey.call(c[:contest_pda]) %></span>
+                  <img src="/solana-mark.svg" alt="" class="w-3 h-3">
+                </span>
+              </a>
+              <a href="<%= explorer.call("address", c[:prize_pool_pda]) %>" target="_blank" rel="noopener"
+                 class="flex items-center justify-between bg-surface-alt rounded px-3 py-2 border border-subtle hover:border-violet/50 group">
+                <span class="text-muted">Prize pool</span>
+                <span class="font-mono text-violet-ink group-hover:underline inline-flex items-center gap-1.5">
+                  <span><%= short_pubkey.call(c[:prize_pool_pda]) %></span>
+                  <img src="/solana-mark.svg" alt="" class="w-3 h-3">
+                </span>
+              </a>
+              <% if c[:create_tx_signature].present? %>
+                <a href="<%= explorer.call("tx", c[:create_tx_signature]) %>" target="_blank" rel="noopener"
+                   class="flex items-center justify-between bg-surface-alt rounded px-3 py-2 border border-subtle hover:border-violet/50 group">
+                  <span class="text-muted">Created <span><%= c[:created_label] %></span></span>
+                  <span class="font-mono text-violet-ink group-hover:underline inline-flex items-center gap-1.5">
+                    <span><%= short_pubkey.call(c[:create_tx_signature]) %></span>
+                    <img src="/solana-mark.svg" alt="" class="w-3 h-3">
+                  </span>
+                </a>
+              <% end %>
             </div>
           </div>
         </div>

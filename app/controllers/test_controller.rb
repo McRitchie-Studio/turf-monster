@@ -279,8 +279,8 @@ class TestController < ApplicationController
   # trip and the seeding call would hang or fail.
   #
   # `onchain: true` also gives each row a Contest PDA address (made up, never
-  # created on chain), so /proof-of-reserves lists it; its spec answers the
-  # browser's RPC reads itself.
+  # created on chain), so /proof-of-reserves lists it; its spec stages the
+  # server's chain read with #stage_reserves.
   E2E_RAIL_SLUG_PREFIX = "e2e-rail-".freeze
 
   def seed_contests
@@ -402,6 +402,40 @@ class TestController < ApplicationController
   def clear_seeded_contests
     removed = Contest.where("slug LIKE ?", "#{E2E_RAIL_SLUG_PREFIX}%").destroy_all.map(&:slug)
     render json: { ok: true, removed: removed }
+  end
+
+  # Stage what /proof-of-reserves' SERVER read finds on chain. The e2e stack's
+  # RPC is a dead loopback and the seeded contests' accounts were never
+  # created, so this runs the real Solana::ReserveReader against a chain that
+  # answers account bytes (`chain: funded`, every pool holding its prize) or
+  # refuses the connection (`chain: down`), and leaves the reader's own cache
+  # entry behind. The page then decodes, caches and renders by its real path.
+  #
+  # It installs a live cache store, as #warm_entry_tokens does and for the same
+  # reason; #reseed restores the configured one.
+  def stage_reserves
+    require Rails.root.join("test/support/reserve_fixtures").to_s
+    Rails.cache = ActiveSupport::Cache::MemoryStore.new if Rails.cache.is_a?(ActiveSupport::Cache::NullStore)
+
+    vault = Solana::Vault.new
+    targets = Contest.listed.where.not(onchain_contest_id: nil).map do |contest|
+      Solana::ReserveReader::Target.new(
+        slug: contest.slug, contest_pda: contest.onchain_contest_id,
+        prize_pool_pda: Solana::Keypair.encode_base58(vault.prize_pool_pda(contest.slug).first)
+      )
+    end
+    client = if params[:chain] == "down"
+      ReserveFixtures::Client.new(raises: Errno::ECONNREFUSED.new)
+    else
+      ReserveFixtures::Client.new(targets.flat_map do |t|
+        [[t.contest_pda, ReserveFixtures.contest_account], [t.prize_pool_pda, ReserveFixtures.pool_account(150_000_000)]]
+      end.to_h)
+    end
+
+    Rails.cache.delete(Solana::ReserveReader.cache_key(targets))
+    snapshot = Solana::ReserveReader.new(client: client).snapshot(targets)
+    render json: { ok: true, status: snapshot.status, contests: targets.size, provider_calls: client.calls.length,
+                   store: Rails.cache.class.name }
   end
 
   # Give the signed-in user a managed (custodial) wallet — i.e. make them a

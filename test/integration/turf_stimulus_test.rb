@@ -145,7 +145,7 @@ class TurfStimulusTest < ActionDispatch::IntegrationTest
   end
 
   test "the static controllers are the public pages' controllers, and none is lazy" do
-    marketing = %w[accordion auto-submit card-filter cost-calculator proof-of-reserves swatch-copy]
+    marketing = %w[accordion auto-submit card-filter cost-calculator swatch-copy]
     entry = %w[desktop-only-notice email-change-notice frame-reload newsletter-state referral-share reveal
                reveal-follow-up session-wipe submit-busy usdc-balance withdraw-card]
     # Signing-page admin controls, static so an early press is never dropped.

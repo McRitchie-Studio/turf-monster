@@ -116,9 +116,9 @@ Rails.application.routes.draw do
   # phrase, buy $25 of USDC through MoonPay inside Phantom, enter a contest.
   get "getting-started", to: "pages#getting_started", as: :getting_started
 
-  # Public proof-of-reserves — reads on-chain Contest PDAs and the shared
-  # vault USDC token account from the browser via Solana RPC, then displays
-  # them next to the Rails-reported figures.
+  # Public proof-of-reserves. The SERVER reads each listed contest's Contest PDA
+  # and prize-pool token account in one batched, briefly cached RPC call
+  # (Solana::ReserveReader); the browser makes none. Throttled in rack_attack.rb.
   get "proof-of-reserves", to: "proof_of_reserves#show", as: :proof_of_reserves
 
   # Public contract transparency page — infographic of the turf-vault
@@ -719,6 +719,7 @@ Rails.application.routes.draw do
     post "test/create_active_entry",      to: "test#create_active_entry"
     post "test/seed_contests",            to: "test#seed_contests"
     post "test/clear_seeded_contests",    to: "test#clear_seeded_contests"
+    post "test/stage_reserves",           to: "test#stage_reserves"
     post "test/set_pending_signatures",   to: "test#set_pending_signatures"
     get  "test/treasury_layout_harness",  to: "test#treasury_layout_harness"
     post "test/grant_managed_wallet",     to: "test#grant_managed_wallet"
