@@ -40,12 +40,14 @@ class Cdp::OfframpSendJobTest < ActiveJob::TestCase
 
   # Vault fake wired so the destination resolves (to_address is a USDC token
   # account) and the balance covers a $19 sell by default.
-  def fake_vault(usdc_balance: 100, account_infos: nil, signature_statuses: {}, send_raises: nil)
+  # `block_height:` is the getBlockHeight answer; nil makes the read fail.
+  def fake_vault(usdc_balance: 100, account_infos: nil, signature_statuses: {}, send_raises: nil, block_height: nil)
     FakeVault.new(
       usdc_balance: usdc_balance,
       account_infos: account_infos || { @to_address => token_account_info },
       signature_statuses: signature_statuses,
-      send_raises: send_raises
+      send_raises: send_raises,
+      block_height: block_height
     )
   end
 
@@ -230,17 +232,63 @@ class Cdp::OfframpSendJobTest < ActiveJob::TestCase
     assert enqueued_jobs.any? { |j| j[:job] == Cdp::OfframpSendJob }, "fresh attempt enqueued"
   end
 
-  test "verify path: a signature absent past the blockhash window (anchored on BROADCAST time) is verified-dead and reset" do
-    ramp = create_ramp(status: "sending", sent_signature: "SigX",
+  test "verify path: a signature absent with the chain past its last valid block height is verified-dead and reset" do
+    ramp = create_ramp(status: "sending", sent_signature: "SigX", last_valid_block_height: 1_000,
                        confirmed_at: 6.minutes.ago, broadcast_at: 6.minutes.ago)
-    vault = fake_vault # signature never appears
+    vault = fake_vault(block_height: 1_001) # signature never appears
 
     perform_with(vault, ramp)
 
     ramp.reload
     assert ramp.cdp_created?
     assert_nil ramp.sent_signature
+    assert_nil ramp.last_valid_block_height, "the dead attempt's ceiling is cleared with it"
     assert_empty vault.client.sent_transactions
+  end
+
+  # THE WALL CLOCK IS NOT THE PROOF. A managed-wallet send the house signed
+  # is rebuilt and signed again by the reset, so a wrong "dead" is a second
+  # transfer of the player's USDC.
+  test "verify path: past five minutes with the height unread or not yet past is ambiguous: never reset" do
+    [nil, 999, 1_000].each do |height|
+      ramp = create_ramp(status: "sending", sent_signature: "SigX", last_valid_block_height: 1_000,
+                         confirmed_at: 1.hour.ago, broadcast_at: 1.hour.ago)
+      vault = fake_vault(block_height: height)
+
+      perform_with(vault, ramp)
+
+      ramp.reload
+      assert ramp.sending?, "block height #{height.inspect}"
+      assert_equal "SigX", ramp.sent_signature
+      assert_empty vault.offramp_build_calls, "must not rebuild"
+      assert_empty vault.client.sent_transactions, "must not re-send"
+    end
+  end
+
+  test "verify path: an error seen only at processed is ambiguous: never reset" do
+    ramp = create_ramp(status: "sending", sent_signature: "SigX", last_valid_block_height: 1_000, broadcast_at: 1.hour.ago)
+    forked = { "err" => { "InstructionError" => [0, "Custom"] }, "confirmationStatus" => "processed" }
+    vault = fake_vault(signature_statuses: { "SigX" => forked }, block_height: 9_999)
+
+    perform_with(vault, ramp)
+
+    ramp.reload
+    assert ramp.sending?, "the error is on a block that can still be dropped"
+    assert_equal "SigX", ramp.sent_signature
+    assert_equal 0, ramp.failed_send_count
+    assert_empty vault.offramp_build_calls
+    assert_empty vault.client.sent_transactions
+    assert enqueued_jobs.any? { |j| j[:job] == Cdp::OfframpSendJob }, "re-verify scheduled"
+  end
+
+  test "the send records a ceiling on the block height it can land in" do
+    ramp = create_ramp
+    vault = fake_vault(block_height: 4_000)
+
+    perform_with(vault, ramp)
+
+    ceiling = 4_000 + OnchainSendVerdict::BLOCKHASH_LIFETIME_BLOCKS + OnchainSendVerdict::BLOCKHASH_CEILING_MARGIN
+    assert_equal ceiling, ramp.reload.last_valid_block_height
   end
 
   test "verify path: an old confirmed_at with a FRESH broadcast is ambiguous — never reset (double-send window)" do

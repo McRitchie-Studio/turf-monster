@@ -396,8 +396,10 @@ module Admin
         # CLAIM THE ROW BEFORE THE WIRE GOES OUT, recording what is about to go
         # out in the same statement. `pending?` above is a READ; two concurrent
         # requests both pass it and both broadcast. See
-        # PendingTransaction#claim_for_broadcast!.
-        unless @tx.claim_for_broadcast!(signature)
+        # PendingTransaction#claim_for_broadcast!. The claim also records a
+        # ceiling on the block height the wire can land in (nil when the
+        # height cannot be read; Reconcile then records one on its first read).
+        unless @tx.claim_for_broadcast!(signature, last_valid_block_height: OnchainSendVerdict.blockhash_ceiling(vault.client))
           raise "This eviction is already being broadcast (it is now #{@tx.status}) — " \
                 "read the signer set back rather than sending a second rotation."
         end

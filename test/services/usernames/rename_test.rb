@@ -200,9 +200,40 @@ class Usernames::RenameTest < ActiveSupport::TestCase
     assert_equal "failed", row.reload.status
   end
 
-  test "status: expired only after the blockhash window, and only on an answered read" do
+  # The chain's block height at the build, and the ceiling #prepare! records
+  # from it: the height the rename's blockhash can no longer land past.
+  BUILD_HEIGHT = 500
+  CEILING = BUILD_HEIGHT + OnchainSendVerdict::BLOCKHASH_LIFETIME_BLOCKS + OnchainSendVerdict::BLOCKHASH_CEILING_MARGIN
+
+  test "prepare records a ceiling on the block height the rename can land in" do
+    @client.block_height = BUILD_HEIGHT
+    assert_equal CEILING, prepare.last_valid_block_height
+
+    @client.block_height = nil
+    other, = wallet_user
+    assert_nil prepare("noheight", user: other).last_valid_block_height, "an unread height records nothing"
+  end
+
+  test "status: an error seen only at processed closes nothing" do
+    @client.block_height = BUILD_HEIGHT
+    row = relayed
+    @client.status = RelayStubClient::FAILED.merge("confirmationStatus" => "processed")
+    @client.block_height = CEILING + 10_000
+
+    travel_to 1.hour.from_now do
+      assert_equal :pending, @service.status(row).state
+      assert_equal "submitted", row.reload.status, "the error is on a block that can still be dropped"
+      assert_raises(Usernames::Rename::Busy) { prepare("secondname") }
+    end
+  end
+
+  test "status: expired only once the chain is past the last valid block height, and only on an answered read" do
+    @client.block_height = BUILD_HEIGHT
     row = relayed
     assert_equal :pending, @service.status(row).state, "absent inside the window is in flight"
+
+    @client.block_height = CEILING + 1
+    assert_equal :pending, @service.status(row).state, "past the height but inside the five-minute floor"
 
     travel_to 6.minutes.from_now do
       @client.status = Net::ReadTimeout.new
@@ -210,16 +241,44 @@ class Usernames::RenameTest < ActiveSupport::TestCase
       assert_equal "submitted", row.reload.status
 
       @client.status = nil
+      # Six minutes of silence is not the proof: height unread, then AT the ceiling.
+      [nil, CEILING].each do |height|
+        @client.block_height = height
+        assert_equal :pending, @service.status(row).state, "block height #{height.inspect}"
+        assert_equal "submitted", row.reload.status
+      end
+
+      @client.block_height = CEILING + 1
       assert_equal :expired, @service.status(row).state
       assert_equal "expired", row.reload.status
     end
   end
 
-  test "status: a rename nobody reported expires from its build time" do
+  test "status: a rename nobody reported expires from its build time, on the same proof" do
+    @client.block_height = BUILD_HEIGHT
     row = prepare
     assert_equal :pending, @service.status(row).state
 
     travel_to 6.minutes.from_now do
+      assert_equal :pending, @service.status(row).state, "the wallet may have sent it; the chain is not past its height"
+      assert_equal "pending", row.reload.status
+
+      @client.block_height = CEILING + 1
+      assert_equal :expired, @service.status(row).state
+    end
+  end
+
+  test "status: a rename built with no readable height is given a ceiling later, and is not expired by that read" do
+    row = relayed
+    assert_nil row.last_valid_block_height
+
+    travel_to 6.minutes.from_now do
+      @client.block_height = 9_000
+      assert_equal :pending, @service.status(row).state
+      late = 9_000 + OnchainSendVerdict::BLOCKHASH_LIFETIME_BLOCKS + OnchainSendVerdict::BLOCKHASH_CEILING_MARGIN
+      assert_equal late, row.reload.last_valid_block_height
+
+      @client.block_height = late + 1
       assert_equal :expired, @service.status(row).state
     end
   end
@@ -379,6 +438,45 @@ class Usernames::RenameTest < ActiveSupport::TestCase
 
     assert_equal({}, Usernames::Rename.sweep(client: @client).to_h)
     assert_equal before, @client.calls.length
+    assert_equal "failed", row.reload.status
+  end
+
+  # THE SWEEP HOLDS THE SAME RULE. It runs with no user watching, so a wrong
+  # "expired" here frees the user to rename again while the first can land.
+  test "the sweep expires nothing on the clock, on an error at processed, or on an unread height" do
+    @client.block_height = BUILD_HEIGHT
+    row = relayed
+
+    travel_to 10.minutes.from_now do
+      could_still_land = [
+        [nil, nil, "absent, height unread"],
+        [nil, CEILING, "absent, height at the ceiling"],
+        [RelayStubClient::FAILED.merge("confirmationStatus" => "processed"), CEILING + 1, "an error at processed"],
+        [{ "err" => nil, "confirmationStatus" => "processed" }, CEILING + 1, "seen at processed"]
+      ]
+      could_still_land.each do |status, height, label|
+        @client.status = status
+        @client.block_height = height
+
+        counts = Usernames::Rename.sweep(client: @client)
+
+        assert_equal 1, counts[:pending], label
+        assert_equal "submitted", row.reload.status, label
+      end
+
+      @client.status = nil
+      @client.block_height = CEILING + 1
+      assert_equal 1, Usernames::Rename.sweep(client: @client)[:expired]
+      assert_equal "expired", row.reload.status
+      assert_equal @was, @user.reload.username
+    end
+  end
+
+  test "the sweep closes a rename whose error is final" do
+    row = relayed
+    @client.status = RelayStubClient::FAILED
+
+    assert_equal 1, Usernames::Rename.sweep(client: @client)[:failed]
     assert_equal "failed", row.reload.status
   end
 

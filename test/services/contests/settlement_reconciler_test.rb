@@ -152,6 +152,22 @@ class Contests::SettlementReconcilerTest < ActiveJob::TestCase
     end
   end
 
+  # The wall clock alone never rewinds: ten minutes of silence with a block
+  # height that cannot be read, or is not past the row's ceiling, is a settle
+  # that can still land. The contest account is not even consulted.
+  [nil, SettlementScenario::CEILING].each do |height|
+    test "no status past the floor with block height #{height.inspect}: still pending, nothing rewinds" do
+      chain = Chain.new(contest_status: "Open", block_height: height)
+
+      result = lapsed!(chain)
+
+      assert_equal :pending, result.status
+      assert_empty chain.contest_reads
+      assert_nil @contest.reload.settlement_error
+      assert_row_kept!
+    end
+  end
+
   test "no status and an account read that fails: nothing changes" do
     chain = Chain.new(contest_raises: "429 Too Many Requests")
 

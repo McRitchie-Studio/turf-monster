@@ -187,19 +187,80 @@ class Contests::PendingReconcilerTest < ActiveSupport::TestCase
     end
   end
 
-  def vault_with_status(slug, status)
-    FakeVault.new(account_infos: {}, signature_statuses: { "Sig-#{slug}" => status })
+  # `block_height:` is the getBlockHeight answer; nil makes the read fail.
+  def vault_with_status(slug, status, block_height: nil)
+    FakeVault.new(account_infos: {}, signature_statuses: { "Sig-#{slug}" => status }, block_height: block_height)
   end
 
-  test "an absent PDA whose signature is NOT FOUND after the blockhash window is a confirmed miss: deleted" do
+  test "an absent PDA whose signature is NOT FOUND with the chain past its last valid height is a confirmed miss: deleted" do
     contest = signed_contest("strand-sig-missing")
+    contest.update_columns(onchain_last_valid_block_height: 1_000)
 
     stats = with_pda_encoding do
-      Contests::PendingReconciler.run(older_than: 10.minutes, vault: vault_with_status("strand-sig-missing", nil))
+      Contests::PendingReconciler.run(older_than: 10.minutes,
+                                      vault: vault_with_status("strand-sig-missing", nil, block_height: 1_001))
     end
 
-    assert_not Contest.exists?(contest.id), "no PDA and a signature the chain never saw, long past its blockhash"
+    assert_not Contest.exists?(contest.id), "no PDA and a signature the chain never saw, past its last valid height"
     assert_equal 1, stats[:deleted]
+  end
+
+  # THE WALL CLOCK DELETES NOTHING. A delete destroys the only Rails record
+  # of a create that may still land.
+  test "a signature NOT FOUND long past the window is left pending while the chain has not proved it dead" do
+    contest = signed_contest("strand-sig-silent")
+    contest.update_columns(onchain_last_valid_block_height: 1_000)
+
+    [nil, 999, 1_000].each do |height|
+      stats = with_pda_encoding do
+        Contests::PendingReconciler.run(older_than: 10.minutes,
+                                        vault: vault_with_status("strand-sig-silent", nil, block_height: height))
+      end
+
+      assert_equal "pending", contest.reload.status, "block height #{height.inspect}"
+      assert_equal 1, stats[:skipped], "block height #{height.inspect}"
+    end
+  end
+
+  test "a row with no recorded height is given one by the sweep, and is deleted only by a later sweep past it" do
+    contest = signed_contest("strand-sig-legacy")
+
+    first = with_pda_encoding do
+      Contests::PendingReconciler.run(older_than: 10.minutes,
+                                      vault: vault_with_status("strand-sig-legacy", nil, block_height: 5_000))
+    end
+    ceiling = 5_000 + OnchainSendVerdict::BLOCKHASH_LIFETIME_BLOCKS + OnchainSendVerdict::BLOCKHASH_CEILING_MARGIN
+    assert_equal 1, first[:skipped]
+    assert_equal ceiling, contest.reload.onchain_last_valid_block_height
+
+    second = with_pda_encoding do
+      Contests::PendingReconciler.run(older_than: 10.minutes,
+                                      vault: vault_with_status("strand-sig-legacy", nil, block_height: ceiling + 1))
+    end
+    assert_equal 1, second[:deleted]
+  end
+
+  test "an error seen only at processed deletes nothing" do
+    contest = signed_contest("strand-sig-forked")
+    contest.update_columns(onchain_last_valid_block_height: 1_000)
+    status = { "err" => { "InstructionError" => [0, { "Custom" => 1 }] }, "confirmationStatus" => "processed" }
+
+    stats = with_pda_encoding do
+      Contests::PendingReconciler.run(older_than: 10.minutes,
+                                      vault: vault_with_status("strand-sig-forked", status, block_height: 9_999))
+    end
+
+    assert_equal "pending", contest.reload.status
+    assert_equal 1, stats[:skipped]
+  end
+
+  test "a new create signature clears the earlier wire's ceiling" do
+    contest = signed_contest("strand-sig-restamped")
+    contest.update_columns(onchain_last_valid_block_height: 1_000)
+
+    contest.update!(onchain_tx_signature: "A-Newer-Create-Signature")
+
+    assert_nil contest.reload.onchain_last_valid_block_height
   end
 
   test "an absent PDA whose signature FAILED on chain is deleted — the create cannot have landed" do

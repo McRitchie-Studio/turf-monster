@@ -192,6 +192,27 @@ class ContestSettlementTest < ActiveSupport::TestCase
     assert_equal "pending", tx.reload.status
   end
 
+  [nil, SettlementScenario::CEILING].each do |height|
+    test "a settle with no status is not expired on the clock alone (block height #{height.inspect})" do
+      tx = broadcast_settle(broadcast_at: 10.minutes.ago)
+      chain = account("Open", block_height: height)
+
+      assert_equal :ambiguous, tx.reconcile_broadcast!(nil, vault: chain)
+
+      assert_empty chain.contest_reads, "nothing is proved dead, so the account is not asked"
+      assert_equal ["submitted", SIGNATURE], [tx.reload.status, tx.tx_signature]
+      assert_nil @contest.reload.settlement_error
+    end
+  end
+
+  test "an error seen only at processed is not a failed settle" do
+    tx = broadcast_settle(broadcast_at: 10.minutes.ago)
+
+    assert_equal :ambiguous, tx.reconcile_broadcast!(FAILED.merge("confirmationStatus" => "processed"), vault: account("Open"))
+
+    assert_equal ["submitted", SIGNATURE], [tx.reload.status, tx.tx_signature]
+  end
+
   # ── the contest account decides every settle rewind ──────────────────────
 
   [nil, FAILED].each do |status|
@@ -334,8 +355,10 @@ class ContestSettlementTest < ActiveSupport::TestCase
   # A graded on-chain contest whose settle was cosigned and broadcast, verdict
   # not in: the row is `submitted` under its signature.
   # The contest account as the chain reads it; `raises:` fails the read.
-  def account(status = nil, raises: nil)
-    SettlementScenario::Chain.new(contest_status: status, contest_raises: raises)
+  # The chain's block height defaults PAST the ceiling #broadcast_settle
+  # claims with, so a row aged past the floor is provably dead.
+  def account(status = nil, raises: nil, block_height: SettlementScenario::PAST_CEILING)
+    SettlementScenario::Chain.new(contest_status: status, contest_raises: raises, block_height: block_height)
   end
 
   def broadcast_settle(broadcast_at: 1.minute.ago)
@@ -343,7 +366,7 @@ class ContestSettlementTest < ActiveSupport::TestCase
     make_entry(score: 100.0)
     grade!
     tx = @contest.reload.settlement_transaction
-    assert tx.claim_for_broadcast!(SIGNATURE)
+    assert tx.claim_for_broadcast!(SIGNATURE, last_valid_block_height: SettlementScenario::CEILING)
     tx.update_columns(broadcast_at: broadcast_at)
     tx
   end

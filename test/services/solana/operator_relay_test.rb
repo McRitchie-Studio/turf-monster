@@ -25,8 +25,11 @@ class Solana::OperatorRelayTest < ActiveSupport::TestCase
     @ticket = ticket("pause", @built, @facts)
   end
 
-  def ticket(action, wire, facts, admin_id: ADMIN_ID)
-    Solana::OperatorRelay.issue(action: action, wire: wire, admin_id: admin_id, facts: facts)
+  # `ceiling:` is the last valid block height sealed into the ticket at the
+  # build; nil is a ticket built while the height could not be read.
+  def ticket(action, wire, facts, admin_id: ADMIN_ID, ceiling: nil)
+    Solana::OperatorRelay.issue(action: action, wire: wire, admin_id: admin_id, facts: facts,
+                                last_valid_block_height: ceiling)
   end
 
   # Fill each wallet's slot of a built wire, as Phantom does. Base64, the form
@@ -332,7 +335,11 @@ class Solana::OperatorRelayTest < ActiveSupport::TestCase
     @service.status(token: @ticket, admin_id: ADMIN_ID)
   end
 
-  test "status: confirmed, failed with the chain's error, unconfirmed, expired, unread" do
+  def status_of(token)
+    @service.status(token: token, admin_id: ADMIN_ID)
+  end
+
+  test "status: confirmed, failed with the chain's error, unconfirmed, unread" do
     @client.status = RelayStubClient::CONFIRMED
     assert_equal :confirmed, status.state
 
@@ -347,14 +354,55 @@ class Solana::OperatorRelayTest < ActiveSupport::TestCase
 
     @client.status = nil
     assert_equal :sent_unconfirmed, status.state, "absent inside the blockhash window is not a verdict"
-    travel_to Time.current + Solana::OperatorRelay::LAPSE + 1.second do
-      assert_equal :expired, status.state
-    end
 
     @client.status = Solana::Client::RpcError.new("HTTP 503 from https://rpc.example/?api-key=SECRET-KEY-VALUE")
     unread = status
     assert_equal :status_unread, unread.state
     assert_no_match(/SECRET|rpc\.example/, unread.as_json.to_json)
+  end
+
+  # An error seen only at `processed` can sit on a fork that is dropped. The
+  # panel says so and does not call the action failed: an operator told
+  # "failed" builds it again.
+  test "status: an error seen only at processed is FAILED (NOT FINAL), shown as unconfirmed" do
+    @client.status = RelayStubClient::FAILED.merge("confirmationStatus" => "processed")
+    @client.block_height = 9_999_999
+
+    travel_to Time.current + Solana::OperatorRelay::LAPSE + 1.second do
+      forked = status
+
+      assert_equal :sent_unconfirmed, forked.state
+      assert_match(/\AFAILED \(NOT FINAL\)\./, forked.message)
+      assert_equal RelayStubClient::FAILED["err"], forked.err
+      assert_match(/program error 6001/, forked.detail)
+    end
+
+    @client.status = RelayStubClient::FAILED.merge("confirmationStatus" => "finalized")
+    assert_equal :failed, status.state
+  end
+
+  test "status: expired only when the chain's finalized height is past the ticket's last valid height" do
+    token = ticket("pause", @built, @facts, ceiling: 1_000)
+    @client.status = nil
+
+    travel_to Time.current + Solana::OperatorRelay::LAPSE + 1.second do
+      # The wall clock alone: height unread, below, and AT the last valid height.
+      [nil, 999, 1_000].each do |height|
+        @client.block_height = height
+        assert_equal :sent_unconfirmed, status_of(token).state, "block height #{height.inspect}"
+      end
+
+      @client.block_height = 1_001
+      assert_equal :expired, status_of(token).state
+      heights = @client.calls.select { |call| call.first == :get_block_height }.map(&:last)
+      assert_equal ["finalized"], heights.uniq, "the proof is the finalized height"
+
+      # A ticket built while the height could not be read is never expired.
+      assert_equal :sent_unconfirmed, status.state
+    end
+
+    # Past the last valid height but inside the five-minute floor: not expired.
+    assert_equal :sent_unconfirmed, status_of(token).state
   end
 
   test "status names the built transaction, and reads only" do

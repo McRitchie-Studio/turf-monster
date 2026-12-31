@@ -8,6 +8,12 @@
 module SettlementScenario
   SERVER_KEY = "F6f8h5yynbnkgWvU5abQx3RJxJpe8EoQmeFBuNKdKzhZ".freeze # stand-in only
 
+  # The last valid block height a broadcast settle row is claimed with, and a
+  # height past it (OnchainSendVerdict: "never landed" needs the finalized
+  # height past the ceiling, not five minutes of silence).
+  CEILING = 1_000
+  PAST_CEILING = CEILING + 1
+
   # The slice of Solana::Vault the reconciler uses.
   class Chain
     attr_reader :client, :contest_reads
@@ -15,8 +21,15 @@ module SettlementScenario
     # `contest_status:` is what the contest account reads; nil is a closed
     # account. `contest_raises:` makes the account read fail. `contest_reads`
     # holds the commitment of every account read.
-    def initialize(statuses: {}, transactions: {}, status_raises: nil, contest_status: "Settled", contest_raises: nil)
-      @client = FakeSolanaClient.new(statuses, transactions: transactions, status_raises: status_raises)
+    #
+    # `block_height:` is what getBlockHeight answers. The default is PAST the
+    # ceiling #broadcast_settlement! claims a row with, so a row a test has
+    # aged past the floor reads as provably dead; pass CEILING (not past it)
+    # or nil (the read fails) for a chain that proves nothing.
+    def initialize(statuses: {}, transactions: {}, status_raises: nil, contest_status: "Settled", contest_raises: nil,
+                   block_height: PAST_CEILING)
+      @client = FakeSolanaClient.new(statuses, transactions: transactions, status_raises: status_raises,
+                                               block_height: block_height)
       @contest_status = contest_status
       @contest_raises = contest_raises
       @contest_reads = []
@@ -62,7 +75,7 @@ module SettlementScenario
   # The settle row as #broadcast leaves it: claimed under `signature`.
   def broadcast_settlement!(contest, signature:, broadcast_at: 2.minutes.ago)
     tx = contest.settlement_transaction
-    raise "no settle transaction queued" unless tx&.claim_for_broadcast!(signature)
+    raise "no settle transaction queued" unless tx&.claim_for_broadcast!(signature, last_valid_block_height: CEILING)
 
     tx.update_columns(broadcast_at: broadcast_at)
     tx
