@@ -417,16 +417,23 @@ test.describe("Phantom cash-out", () => {
     await poll("sending");
     expect(await step()).toBe("send");
 
-    // 4. CONTROL: a managed-wallet cash-out at settling asks nothing.
+    // 4. CONTROL: a managed-wallet cash-out at settling asks nothing. The
+    //    Phantom poll that follows is then the very next request the server
+    //    sees, so the count rises by exactly one.
     const before = asks;
+    answer = { ok: true, state: "pending" };
     await page.evaluate(() => {
       window.__flowProps.step = "settling";
       window.__flowProps.walletMode = "web2";
       window.__flowProps.sendError = "";
     });
     await poll("sending");
-    await page.waitForTimeout(200);
-    expect(asks).toBe(before);
+    expect(await step()).toBe("settling");
+    await page.evaluate(() => {
+      window.__flowProps.walletMode = "web3";
+    });
+    await poll("sending");
+    await expect.poll(() => asks).toBe(before + 1);
     expect(await step()).toBe("settling");
   });
 });

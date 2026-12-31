@@ -7,9 +7,7 @@ require "test_helper"
 # So each one is refused at the request anywhere else, as #grant_web3_wallet
 # and its siblings are.
 class TestChainStagingGateTest < ActionDispatch::IntegrationTest
-  WALLET = "9gACvVbZnyGMdbV5rvR5bH5cXjWWkBtHLrJyUbTBpRkG".freeze
-
-  teardown { TestController.unstage_operator_chain! }
+  WALLET = Solana::Keypair.generate.to_base58
 
   def in_env(name, &block)
     Rails.stub(:env, ActiveSupport::EnvironmentInquirer.new(name), &block)
@@ -35,15 +33,28 @@ class TestChainStagingGateTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "control: in test the staging endpoint stages, so the refusal above is the guard's" do
-    post "/test/stage_operator_chain", params: { chain: "confirmed", wallets: WALLET }
-
-    assert_response :success
-    assert TestController.staged_operator_chain
-    assert_includes Solana::Config::MULTISIG_SIGNERS, WALLET
-
+  # The control reads; it does not stage. Staging prepends modules onto
+  # Solana::Config and Solana::Vault for the whole process, which is right for
+  # the e2e server and wrong for this one: every later test that stubs those
+  # classes would run through them.
+  test "control: in test the same routes answer, so the refusal above is the guard's" do
     get "/test/operator_chain_calls"
     assert_response :success
-    assert JSON.parse(response.body)["staged"]
+    assert_equal false, JSON.parse(response.body)["staged"]
+
+    post "/test/retune_operator_chain", params: { chain: "failed" }
+    assert_response :unprocessable_entity
+    assert_equal "no staged chain", JSON.parse(response.body)["error"]
+  end
+
+  test "each guarded action carries the request guard in its own body" do
+    source = Rails.root.join("app/controllers/test_controller.rb").read
+    guard = "return head :forbidden unless Rails.env.test? || Rails.env.development?"
+
+    %w[stage_reserves stage_operator_chain operator_chain_calls retune_operator_chain].each do |action|
+      body = source[/^  def #{action}\n(.*?)^  end\n/m, 1]
+      assert body, "#{action} not found"
+      assert_equal guard, body.lines.first.strip, "#{action}: the guard is the first statement"
+    end
   end
 end
