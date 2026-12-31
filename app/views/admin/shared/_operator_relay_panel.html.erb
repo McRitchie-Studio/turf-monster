@@ -1,0 +1,29 @@
+<%# What became of the transaction the operator just signed, as the SERVER
+    reports it (Solana::OperatorRelay::STATES). operator_relay.js shows the one
+    badge whose name is the state and fills the rest. Hidden until the first
+    answer; after that it is never blank. One badge per state, written out, so
+    every class here is in the stylesheet. %>
+<div id="operator-relay-panel" class="card p-4 mb-6" hidden data-relay-state="" role="status" aria-live="assertive" data-test="operator-relay-panel">
+  <div class="flex flex-wrap items-center gap-2 mb-2">
+    <span hidden data-relay-badge="not_sent" class="inline-flex items-center px-2 py-0.5 rounded text-xs font-bold bg-red-100 text-red-800">NOT SENT</span>
+    <span hidden data-relay-badge="sent_unconfirmed" class="inline-flex items-center px-2 py-0.5 rounded text-xs font-bold bg-yellow-100 text-yellow-800">SENT, UNCONFIRMED</span>
+    <span hidden data-relay-badge="send_unclear" class="inline-flex items-center px-2 py-0.5 rounded text-xs font-bold bg-yellow-100 text-yellow-800">SEND UNCLEAR</span>
+    <span hidden data-relay-badge="confirmed" class="inline-flex items-center px-2 py-0.5 rounded text-xs font-bold bg-green-100 text-green-800">CONFIRMED</span>
+    <span hidden data-relay-badge="failed" class="inline-flex items-center px-2 py-0.5 rounded text-xs font-bold bg-red-100 text-red-800">FAILED ON CHAIN</span>
+    <span hidden data-relay-badge="expired" class="inline-flex items-center px-2 py-0.5 rounded text-xs font-bold bg-red-100 text-red-800">NEVER LANDED</span>
+    <span hidden data-relay-badge="status_unread" class="inline-flex items-center px-2 py-0.5 rounded text-xs font-bold bg-yellow-100 text-yellow-800">STATUS UNREAD</span>
+    <span class="text-xs text-muted">Transaction state, as this server reads it</span>
+  </div>
+  <p data-relay-message class="text-sm text-heading mb-2"></p>
+  <dl class="text-xs space-y-1">
+    <div data-relay-signature-row hidden>
+      <dt class="text-muted inline">Signature</dt>
+      <dd class="inline font-mono break-all" data-relay-signature></dd>
+    </div>
+    <div data-relay-error-row hidden>
+      <dt class="text-muted inline">Chain error</dt>
+      <dd class="inline font-mono break-all text-danger-ink" data-relay-error></dd>
+    </div>
+  </dl>
+  <p data-relay-next class="text-sm text-secondary mt-2"></p>
+</div>

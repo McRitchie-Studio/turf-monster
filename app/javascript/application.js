@@ -12,6 +12,7 @@ import "solana_stores"
 // declared addresses, and after solana_utils for window.refreshSession.
 import "wallet_signal"
 import "cosign_signatures"
+import "operator_relay"
 import "cosign"
 import "lock_contest"
 import "turf_board"
