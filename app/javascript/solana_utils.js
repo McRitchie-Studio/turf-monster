@@ -129,53 +129,19 @@ export async function authedFetch(url, opts) {
   return null;
 }
 
-// Poll getSignatureStatuses over HTTP until confirmed/finalized or error.
-// Replaces web3.js connection.confirmTransaction, which opens a WebSocket
-// signature subscription (auto-derived ws:// at port+1) and surfaces a
-// misleading 30s "unknown" timeout. turf-monster has NO RPC proxy — the
-// client holds its OWN endpoint (data-solana-rpc-url, from
-// Solana::Config.public_rpc_url), so we POST JSON-RPC straight to it. That
-// attribute is deliberately NOT the server's keyed endpoint: it is a
-// credential-free public/browser URL, so anything the client posts must be
-// safe to send over a rate-limited endpoint. ~1.5s interval, ~60s ceiling.
-//   confirmed/finalized → resolves with the status object
-//   st.err              → throws (tx failed on-chain)
-//   timeout             → throws (tx may still land — check explorer)
-export async function pollConfirmation(rpcUrl, sig, opts) {
-  opts = opts || {};
-  var intervalMs = opts.intervalMs || 1500;
-  var timeoutMs  = opts.timeoutMs  || 60000;
-  var deadline   = Date.now() + timeoutMs;
-  // Optional per-poll observer (e.g. the contest-create flow logs each result).
-  var onPoll = typeof opts.onPoll === 'function' ? opts.onPoll : null;
-  var attempt = 0;
-
-  while (Date.now() < deadline) {
-    attempt++;
-    var resp = await fetch(rpcUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        jsonrpc: '2.0', id: 1, method: 'getSignatureStatuses',
-        params: [[sig], { searchTransactionHistory: true }]
-      })
-    });
-    if (resp.ok) {
-      var out = await resp.json();
-      if (out.error) throw new Error('getSignatureStatuses RPC error: ' + JSON.stringify(out.error));
-      var st = out.result && out.result.value && out.result.value[0];
-      if (onPoll) { try { onPoll(attempt, st, out); } catch (e) { /* observer must never break polling */ } }
-      if (st) {
-        if (st.err) throw new Error('Transaction failed on-chain: ' + JSON.stringify(st.err));
-        var status = st.confirmationStatus;
-        if (status === 'confirmed' || status === 'finalized') return st;
-      }
-    }
-    await new Promise(function(r) { setTimeout(r, intervalMs); });
-  }
-  throw new Error('Confirmation timed out after ' + (timeoutMs / 1000) + 's (the transaction may still land — check the explorer).');
-}
-window.pollConfirmation = pollConfirmation;
+// NO pollConfirmation HERE ANY MORE, AND NO RPC ENDPOINT TO POLL.
+//
+// This file used to export a getSignatureStatuses poll that POSTed JSON-RPC
+// straight from the page to `data-solana-rpc-url`. On mainnet that attribute
+// was the public cluster endpoint, which answers 403 to any request carrying
+// an Origin header, so every poll failed and every flow that waited on it
+// timed out. The keyed provider cannot be given to a browser. Each wallet
+// flow now asks THIS APP's server what became of its transaction, and the
+// server asks its own provider: accounts#username_status (rename),
+// cdp/offramp_sends#send_status (Phantom cash-out), and the entry, lock and
+// contest-create endpoints that broadcast and confirm inside one request.
+// test/integration/no_browser_rpc_guard_test.rb fails if a page is handed an
+// RPC URL again.
 
 // Navbar hydrate. The navbar now renders cache-first (the server no longer
 // blocks the HTML render on the USDC/USDT/seeds RPCs), so this single call
