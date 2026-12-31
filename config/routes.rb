@@ -720,6 +720,7 @@ Rails.application.routes.draw do
     post "test/create_active_entry",      to: "test#create_active_entry"
     post "test/seed_contests",            to: "test#seed_contests"
     post "test/clear_seeded_contests",    to: "test#clear_seeded_contests"
+    post "test/stage_reserves",           to: "test#stage_reserves"
     post "test/set_pending_signatures",   to: "test#set_pending_signatures"
     get  "test/treasury_layout_harness",  to: "test#treasury_layout_harness"
     post "test/grant_managed_wallet",     to: "test#grant_managed_wallet"

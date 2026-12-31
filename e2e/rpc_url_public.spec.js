@@ -16,9 +16,12 @@ const { test, expect } = require("@playwright/test");
 //
 //   2. "Does the client RPC path still work off what the server now emits?" —
 //      acceptance criterion 2, and answerable ONLY in a browser. That is this
-//      file. Nothing below is a markup assertion: one drives web3.js against
-//      the live dataset value, the other reads text that DOES NOT EXIST in the
-//      response bytes.
+//      file. It is not a markup assertion: it drives web3.js against the
+//      live dataset value.
+//
+// /proof-of-reserves used to be the second spec here: it printed the endpoint
+// as page text. It now reads on the server and hands the browser no endpoint;
+// e2e/proof_of_reserves.spec.js holds that page.
 //
 // The credential predicate is still asserted here as a standing tripwire. It
 // is cheap, and if the e2e stack is ever pointed at a keyed endpoint it turns
@@ -66,25 +69,5 @@ test.describe("browser-facing Solana RPC endpoint", () => {
     expect(probe.value, "the layout emitted no RPC URL — every client TX flow needs one").toBeTruthy();
     expect(probe.endpoint, "web3.js did not accept the emitted endpoint").toBe(probe.value);
     expect(credentialed(probe.value), `credentialed RPC URL reached the browser`).toBe(false);
-  });
-
-  // /proof-of-reserves is PUBLIC and prints the endpoint to the visitor as
-  // page text. This is the surface that leaked the key to unauthenticated
-  // visitors, so this tier reads what the visitor is actually shown.
-  test("proof-of-reserves renders its endpoint to the visitor at runtime", async ({ page }) => {
-    await page.goto("/proof-of-reserves");
-
-    const shown = page.locator('[data-test="proof-of-reserves-rpc-url"]').first();
-    await expect(shown).toBeVisible();
-    // An empty string here means the page is telling the visitor nothing.
-    await expect(shown).not.toHaveText("");
-
-    // Assert the PREDICATE, never the literal: a failure here must not print
-    // the endpoint it is complaining about into a CI log.
-    const rendered = (await shown.textContent()).trim();
-    expect(
-      credentialed(rendered),
-      "the public page rendered a credentialed endpoint as visible text"
-    ).toBe(false);
   });
 });
