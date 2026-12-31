@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_29_012831) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_31_120000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
 
@@ -185,6 +185,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_29_012831) do
     t.datetime "created_at", null: false
     t.string "direction", null: false
     t.integer "failed_send_count", default: 0, null: false
+    t.bigint "last_valid_block_height"
     t.string "network", default: "solana", null: false
     t.string "partner_user_ref"
     t.string "payment_method"
@@ -261,6 +262,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_29_012831) do
     t.boolean "onchain_cancelled", default: false, null: false
     t.boolean "onchain_closed", default: false, null: false
     t.string "onchain_contest_id"
+    t.bigint "onchain_last_valid_block_height"
     t.datetime "onchain_reconcile_flagged_at"
     t.boolean "onchain_settled", default: false, null: false
     t.string "onchain_tx_signature"
@@ -703,6 +705,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_29_012831) do
     t.jsonb "cosigner_addresses", default: [], null: false
     t.datetime "created_at", null: false
     t.string "initiator_address"
+    t.bigint "last_valid_block_height"
     t.jsonb "metadata", default: {}
     t.text "serialized_tx", null: false
     t.string "slug"

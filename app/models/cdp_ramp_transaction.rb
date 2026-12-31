@@ -133,11 +133,32 @@ class CdpRampTransaction < ApplicationRecord
   # broadcast_at records the actual broadcast-attempt time — the send job's
   # blockhash-lapse verdict anchors HERE, never on confirmed_at (the user's
   # confirmation click can legally precede the broadcast by minutes).
-  def mark_sending!(signature)
+  #
+  # last_valid_block_height is the CEILING on the block height this wire can
+  # land in (OnchainSendVerdict.blockhash_ceiling, read by the caller after the
+  # wire was built). It is written in the same statement as the signature it
+  # belongs to, nil included, so a ceiling never outlives its wire. A nil is
+  # filled in by the first verdict read (#record_send_ceiling!).
+  def mark_sending!(signature, last_valid_block_height: nil)
     return false if signature.blank?
     return true if sending? && sent_signature == signature
     return false unless cdp_created?
-    update!(status: :sending, sent_signature: signature, broadcast_at: Time.current)
+    update!(status: :sending, sent_signature: signature, broadcast_at: Time.current,
+            last_valid_block_height: last_valid_block_height)
+  end
+
+  # OnchainSendVerdict: give the outstanding send a ceiling it did not get at
+  # its claim. Guarded on the signature, so it can only attach to that wire.
+  def record_send_ceiling!(height)
+    return false if height.nil? || !sending? || sent_signature.blank?
+
+    won = self.class.where(id: id, status: "sending", sent_signature: sent_signature, last_valid_block_height: nil)
+                    .update_all(last_valid_block_height: height) == 1
+    if won
+      self.last_valid_block_height = height
+      clear_attribute_changes([:last_valid_block_height])
+    end
+    won
   end
 
   # Offramp send confirmed on-chain (managed mode, from :sending) or a
@@ -163,13 +184,14 @@ class CdpRampTransaction < ApplicationRecord
 
   # DELIBERATE rewind — the one exception to "never rewind", allowed only
   # after an on-chain verification proved the broadcast definitively failed
-  # (getSignatureStatuses returned an err, or the blockhash window lapsed with
-  # the signature never appearing). Clears the dead signature AND its
-  # broadcast_at anchor so a fresh, fully re-guarded attempt can build a new
-  # transaction with its own broadcast timestamp.
+  # (getSignatureStatuses returned an err at confirmed or finalized, or the
+  # finalized block height passed the send's last valid height with the
+  # signature never appearing). Clears the dead signature, its broadcast_at
+  # anchor AND its block-height ceiling so a fresh, fully re-guarded attempt
+  # can build a new transaction with its own.
   def reset_failed_send!
     return false unless sending?
-    update!(status: :cdp_created, sent_signature: nil, broadcast_at: nil)
+    update!(status: :cdp_created, sent_signature: nil, broadcast_at: nil, last_valid_block_height: nil)
   end
 
   # ── THE FAILED-SEND CAP (cap-cashout-failed-send-rearms) ─────────────────
@@ -220,7 +242,8 @@ class CdpRampTransaction < ApplicationRecord
       update!(status: :failed, failed_send_count: count)
       :exhausted
     else
-      update!(status: :cdp_created, sent_signature: nil, broadcast_at: nil, failed_send_count: count)
+      update!(status: :cdp_created, sent_signature: nil, broadcast_at: nil, last_valid_block_height: nil,
+              failed_send_count: count)
       :rearmed
     end
   end

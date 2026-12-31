@@ -89,6 +89,13 @@ class Contest < ApplicationRecord
   # for why Sluggable's overwrite-on-save is neutralized.
   before_validation :backfill_slug, on: :create
 
+  # `onchain_last_valid_block_height` is the ceiling on the block height the
+  # create transaction named by `onchain_tx_signature` can land in
+  # (Contests::PendingReconciler records it; OnchainSendVerdict reads it). It
+  # belongs to that one signature, so a save that changes the signature drops
+  # it: a new wire must never be called dead on an older wire's height.
+  before_save :clear_stale_create_ceiling, if: :will_save_change_to_onchain_tx_signature?
+
   # Turf Totals contests run off a Slate.
   validates :slate, presence: true, if: :turf_totals?
 
@@ -1092,6 +1099,9 @@ class Contest < ApplicationRecord
 
   private
 
+  def clear_stale_create_ceiling
+    self.onchain_last_valid_block_height = nil unless will_save_change_to_onchain_last_valid_block_height?
+  end
 
   # NEUTRALIZE Sluggable's derive. Sluggable runs `before_save :set_slug` on a
   # new or blank-slug row, and its default does `self.slug = name_slug`, which

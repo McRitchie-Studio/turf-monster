@@ -7,10 +7,11 @@
 # played.
 class RelayStubClient
   attr_reader :calls
-  attr_accessor :simulation, :send_answer, :status, :transaction, :account_info
+  attr_accessor :simulation, :send_answer, :status, :transaction, :account_info, :block_height
 
   def initialize
     @calls = []
+    @block_height = nil         # getBlockHeight: nil raises, as an unreachable node does
     @blockhash = Solana::Keypair.generate.to_base58
     @simulation = { "err" => nil, "logs" => [] }
     @send_answer = :echo        # the node answers the wire's own signature
@@ -55,6 +56,17 @@ class RelayStubClient
   def confirm_transaction(signature, **_options)
     calls << [:confirm_transaction, signature]
     { "value" => [answer(@status)] }
+  end
+
+  # The cluster's block height at the commitment asked for. A Hash answers per
+  # commitment ({ "confirmed" => 100, "finalized" => 90 }). Unset, it raises:
+  # a test that never seeded a height can never be told a wire is dead.
+  def get_block_height(commitment: "confirmed", **_options)
+    calls << [:get_block_height, commitment]
+    value = @block_height.is_a?(Hash) ? @block_height[commitment] : @block_height
+    raise Solana::Client::RpcError, "simulated getBlockHeight failure" if value.nil?
+
+    answer(value)
   end
 
   def get_transaction(signature, **_options)

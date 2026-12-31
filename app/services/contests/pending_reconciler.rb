@@ -277,13 +277,36 @@ module Contests
     # no nonce (pinned in vault_create_contest_server_funded_test.rb). No
     # contest-create builder reads the nonce at all (retire-nonce-contest-prepare;
     # contest_create_never_nonce_anchored_test.rb).
-    BroadcastAnchor = Struct.new(:broadcast_at) { include OnchainSendVerdict }
+    #
+    # THE WINDOW IS THE FLOOR, NOT THE PROOF. "Still absent" deletes the row
+    # only when the FINALIZED block height is past the ceiling recorded for
+    # this signature (contests.onchain_last_valid_block_height). The first
+    # sweep that finds no status records the ceiling and skips; a later sweep,
+    # with the height past it, reads the status again and only then answers
+    # :never_landed. A height that cannot be read is :ambiguous: the row waits.
+    BroadcastAnchor = Struct.new(:contest, :signature, :broadcast_at) do
+      include OnchainSendVerdict
+
+      def send_last_valid_block_height = contest.onchain_last_valid_block_height
+
+      # Guarded on the signature the ceiling was read for. Contest clears the
+      # column whenever that signature changes (#clear_stale_create_ceiling).
+      def record_send_ceiling!(height)
+        return false if height.nil?
+
+        won = Contest.where(id: contest.id, onchain_tx_signature: signature, onchain_last_valid_block_height: nil)
+                     .update_all(onchain_last_valid_block_height: height) == 1
+        contest.reload if won
+        won
+      end
+    end
 
     def signature_verdict(contest)
+      signature = contest.onchain_tx_signature
       attempts = 0
       begin
         attempts += 1
-        status = @vault.client.confirm_transaction(contest.onchain_tx_signature).dig("value", 0)
+        status = @vault.client.confirm_transaction(signature).dig("value", 0)
       rescue StandardError => e
         if attempts < 2
           sleep(0.25)
@@ -293,7 +316,9 @@ module Contests
         return :unknown
       end
       anchor = [contest.created_at, contest.updated_at].compact.max
-      BroadcastAnchor.new(anchor).send_verdict(status)
+      BroadcastAnchor.new(contest, signature, anchor).chain_send_verdict(status, client: @vault.client) do
+        @vault.client.confirm_transaction(signature).dig("value", 0)
+      end
     end
 
     # Names what would be destroyed or orphaned, so the alert says which of the

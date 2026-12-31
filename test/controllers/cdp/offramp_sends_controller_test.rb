@@ -374,8 +374,18 @@ class Cdp::OfframpSendsControllerTest < ActionDispatch::IntegrationTest
   # confirm_transaction (getSignatureStatuses WITH searchTransactionHistory),
   # which is the lookup that can tell an unindexed send from a dead one.
 
-  def cosign_post(ramp, vault:, statuses: {}, signed_tx: "PHANTOM_SIGNED_WIRE")
-    fake_client = FakeSolanaClient.new(statuses, account_infos: { @to_address => token_account_info })
+  #
+  # `block_height` is what getBlockHeight answers, at every commitment. Left
+  # nil the read FAILS, as it does on a dead node, so a test that seeds no
+  # height can never be told a send is dead. CEILING is the last valid height
+  # a row under test is created with.
+  CEILING = 1_000
+  PAST_CEILING = CEILING + 1
+  PAST_FLOOR = CdpRampTransaction::BLOCKHASH_LAPSE + 1.minute
+
+  def cosign_post(ramp, vault:, statuses: {}, signed_tx: "PHANTOM_SIGNED_WIRE", block_height: nil, status_raises: nil)
+    fake_client = FakeSolanaClient.new(statuses, account_infos: { @to_address => token_account_info },
+                                                 block_height: block_height, status_raises: status_raises)
     stub_solana_client(fake_client) do
       Solana::Vault.stub :new, vault do
         post cdp_offramp_cosign_send_path,
@@ -409,20 +419,41 @@ class Cdp::OfframpSendsControllerTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "cosign_send re-arms once the blockhash window has lapsed with the send absent" do
+  test "cosign_send re-arms once the chain is past the send's last valid block height with the send absent" do
     with_cdp_ramp do
       ramp = create_ramp(wallet_mode: "web3", status: "sending", sent_signature: "NeverLanded111",
-                         broadcast_at: (CdpRampTransaction::BLOCKHASH_LAPSE + 1.minute).ago)
+                         broadcast_at: PAST_FLOOR.ago, last_valid_block_height: CEILING)
       log_in_as @user
 
       vault = FakeVault.new
-      cosign_post(ramp, vault: vault, statuses: {})
+      cosign_post(ramp, vault: vault, statuses: {}, block_height: PAST_CEILING)
 
       assert_response :success
       assert_equal ["PHANTOM_SIGNED_WIRE"], vault.offramp_cosign_calls
       ramp.reload
       assert ramp.sending?
       assert_equal "FakeOfframpSendSig", ramp.sent_signature, "the dead signature is replaced"
+      expected = PAST_CEILING + OnchainSendVerdict::BLOCKHASH_LIFETIME_BLOCKS + OnchainSendVerdict::BLOCKHASH_CEILING_MARGIN
+      assert_equal expected, ramp.last_valid_block_height, "the new send records its own ceiling, not the dead one's"
+    end
+  end
+
+  test "cosign_send does NOT re-arm on the wall clock: past five minutes with the height unread or not yet past" do
+    with_cdp_ramp do
+      ramp = create_ramp(wallet_mode: "web3", status: "sending", sent_signature: "Silent111",
+                         broadcast_at: 1.hour.ago, last_valid_block_height: CEILING)
+      log_in_as @user
+      vault = FakeVault.new
+
+      [nil, CEILING - 1, CEILING].each do |height|
+        cosign_post(ramp, vault: vault, statuses: {}, block_height: height)
+
+        assert_response :unprocessable_entity, "block height #{height.inspect}"
+        assert_match(/still being confirmed/, JSON.parse(response.body)["error"])
+        assert_empty vault.offramp_cosign_calls,
+                     "block height #{height.inspect}: silence on a slow or halted cluster is not a dead blockhash"
+        assert_equal "Silent111", ramp.reload.sent_signature
+      end
     end
   end
 
@@ -433,12 +464,41 @@ class Cdp::OfframpSendsControllerTest < ActionDispatch::IntegrationTest
       log_in_as @user
 
       vault = FakeVault.new
-      cosign_post(ramp, vault: vault,
-                  statuses: { "Failed111" => { "err" => { "InstructionError" => 1 } } })
+      cosign_post(ramp, vault: vault, statuses: { "Failed111" => failed_status })
 
       assert_response :success
       assert_equal ["PHANTOM_SIGNED_WIRE"], vault.offramp_cosign_calls,
-                   "an err verdict proves the funds did not move, so a fresh attempt is safe immediately"
+                   "an err at a confirmed block proves the funds did not move, so a fresh attempt is safe immediately"
+    end
+  end
+
+  test "REGRESSION: an error seen only at processed re-arms nothing, on either door" do
+    with_cdp_ramp do
+      ramp = create_ramp(wallet_mode: "web3", status: "sending", sent_signature: "Forked111",
+                         broadcast_at: 1.hour.ago, last_valid_block_height: CEILING)
+      log_in_as @user
+      vault = FakeVault.new
+      forked = { "Forked111" => failed_status.merge("confirmationStatus" => "processed") }
+
+      # Every aid to a wrong answer is present: an old broadcast and a height
+      # past the ceiling. The error is still not final.
+      prepare_post(ramp, vault: vault, statuses: forked, block_height: PAST_CEILING)
+      assert_response :unprocessable_entity
+      assert_match(/still being confirmed/, JSON.parse(response.body)["error"])
+
+      cosign_post(ramp, vault: vault, statuses: forked, block_height: PAST_CEILING)
+      assert_response :unprocessable_entity
+      assert_match(/still being confirmed/, JSON.parse(response.body)["error"])
+
+      assert_empty vault.offramp_unsigned_calls, "a second transfer was built on an error that is not final"
+      assert_empty vault.offramp_cosign_calls, "the house signed a second transfer on an error that is not final"
+      ramp.reload
+      assert ramp.sending?
+      assert_equal "Forked111", ramp.sent_signature
+      assert_equal 0, ramp.failed_send_count
+
+      status_post(ramp, statuses: forked, block_height: PAST_CEILING)
+      assert_equal "pending", JSON.parse(response.body)["state"], "the page is offered no retry"
     end
   end
 
@@ -571,8 +631,7 @@ class Cdp::OfframpSendsControllerTest < ActionDispatch::IntegrationTest
 
       vault = FakeVault.new
       vault.offramp_preflight_raises = "Pre-flight simulation failed: blocked"
-      cosign_post(ramp, vault: vault,
-                  statuses: { "Failed111" => { "err" => { "InstructionError" => 1 } } })
+      cosign_post(ramp, vault: vault, statuses: { "Failed111" => failed_status })
 
       assert_response :unprocessable_entity
       assert_nil JSON.parse(response.body)["signed_tx"]
@@ -736,11 +795,11 @@ class Cdp::OfframpSendsControllerTest < ActionDispatch::IntegrationTest
   test "a never-landed re-arm is not counted against the cap" do
     with_cdp_ramp do
       ramp = create_ramp(wallet_mode: "web3", status: "sending", sent_signature: "NeverLanded111",
-                         broadcast_at: (CdpRampTransaction::BLOCKHASH_LAPSE + 1.minute).ago,
+                         broadcast_at: PAST_FLOOR.ago, last_valid_block_height: CEILING,
                          failed_send_count: CdpRampTransaction::MAX_FAILED_SENDS - 1)
       log_in_as @user
 
-      cosign_post(ramp, vault: FakeVault.new, statuses: {})
+      cosign_post(ramp, vault: FakeVault.new, statuses: {}, block_height: PAST_CEILING)
 
       assert_response :success, "a send that never executed charged the house nothing, so it cannot close the row"
       ramp.reload
@@ -935,8 +994,8 @@ class Cdp::OfframpSendsControllerTest < ActionDispatch::IntegrationTest
     end
   end
 
-  def status_post(ramp, statuses: {}, status_raises: nil)
-    fake_client = FakeSolanaClient.new(statuses, status_raises: status_raises)
+  def status_post(ramp, statuses: {}, status_raises: nil, block_height: nil)
+    fake_client = FakeSolanaClient.new(statuses, status_raises: status_raises, block_height: block_height)
     stub_solana_client(fake_client) do
       post cdp_offramp_send_status_path, params: { partner_user_ref: ramp.partner_user_ref }, as: :json
     end
@@ -996,15 +1055,46 @@ class Cdp::OfframpSendsControllerTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "send_status: expired only once the blockhash window has lapsed" do
+  test "send_status: expired only once the chain is past the send's last valid block height" do
     with_cdp_ramp do
-      ramp = sending_ramp(broadcast_at: 6.minutes.ago)
+      ramp = sending_ramp(broadcast_at: 6.minutes.ago, last_valid_block_height: CEILING)
       log_in_as @user
 
-      status_post(ramp)
+      # Six minutes of silence is not the proof. Height unread, then not past.
+      [nil, CEILING].each do |height|
+        status_post(ramp, block_height: height)
+        assert_equal "pending", JSON.parse(response.body)["state"], "block height #{height.inspect}"
+      end
+
+      client = status_post(ramp, block_height: PAST_CEILING)
 
       assert_equal "expired", JSON.parse(response.body)["state"]
+      assert_equal ["finalized"], client.block_height_calls, "the proof is the FINALIZED height"
+      assert_equal 2, client.status_calls.size, "the status is read again after the height"
       assert ramp.reload.sending?
+    end
+  end
+
+  test "send_status: a height past the ceiling inside the five-minute floor is still pending" do
+    with_cdp_ramp do
+      ramp = sending_ramp(broadcast_at: 2.minutes.ago, last_valid_block_height: CEILING)
+      log_in_as @user
+
+      status_post(ramp, block_height: PAST_CEILING)
+
+      assert_equal "pending", JSON.parse(response.body)["state"]
+    end
+  end
+
+  test "send_status: a send claimed with no ceiling is given one on its first read, and is not expired by it" do
+    with_cdp_ramp do
+      ramp = sending_ramp(broadcast_at: 1.hour.ago)
+      log_in_as @user
+
+      status_post(ramp, block_height: 5_000)
+
+      assert_equal "pending", JSON.parse(response.body)["state"]
+      assert_operator ramp.reload.last_valid_block_height, :>, 5_000
     end
   end
 
@@ -1067,9 +1157,9 @@ class Cdp::OfframpSendsControllerTest < ActionDispatch::IntegrationTest
   # (status: sending)". So the re-arm in #cosign could not be reached from
   # the page, and a player whose send failed could not retry.
 
-  def prepare_post(ramp, vault:, statuses: {}, status_raises: nil)
+  def prepare_post(ramp, vault:, statuses: {}, status_raises: nil, block_height: nil)
     fake_client = FakeSolanaClient.new(statuses, account_infos: { @to_address => token_account_info },
-                                                 status_raises: status_raises)
+                                                 status_raises: status_raises, block_height: block_height)
     stub_solana_client(fake_client) do
       Solana::Vault.stub :new, vault do
         post cdp_offramp_prepare_send_path, params: { partner_user_ref: ramp.partner_user_ref }, as: :json
@@ -1097,11 +1187,16 @@ class Cdp::OfframpSendsControllerTest < ActionDispatch::IntegrationTest
 
   test "prepare_send builds again once the recorded send can no longer land" do
     with_cdp_ramp do
-      ramp = sending_ramp(broadcast_at: (CdpRampTransaction::BLOCKHASH_LAPSE + 1.minute).ago)
+      ramp = sending_ramp(broadcast_at: PAST_FLOOR.ago, last_valid_block_height: CEILING)
       log_in_as @user
       vault = FakeVault.new
 
+      # Past the five-minute floor alone, it still refuses.
       prepare_post(ramp, vault: vault)
+      assert_response :unprocessable_entity
+      assert_empty vault.offramp_unsigned_calls, "a transfer was built on the wall clock alone"
+
+      prepare_post(ramp, vault: vault, block_height: PAST_CEILING)
 
       assert_response :success, response.body
       assert_equal 1, vault.offramp_unsigned_calls.size

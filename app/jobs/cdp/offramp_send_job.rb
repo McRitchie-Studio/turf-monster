@@ -152,8 +152,11 @@ module Cdp
       )
 
       # Durably persist the signature BEFORE the broadcast attempt completes —
-      # everything after this line is recoverable via the verify path.
-      unless ramp.mark_sending!(built[:signature])
+      # everything after this line is recoverable via the verify path. The
+      # ceiling on the block height this wire can land in goes in the same
+      # write (nil when the height cannot be read; the verify path fills it).
+      ceiling = OnchainSendVerdict.blockhash_ceiling(vault.client)
+      unless ramp.mark_sending!(built[:signature], last_valid_block_height: ceiling)
         return refuse(ramp, "state changed before send (now #{ramp.reload.status})")
       end
 
@@ -173,12 +176,18 @@ module Cdp
     # ── Verify-before-retry ──────────────────────────────────────────────────
 
     def verify_pending_send(ramp)
-      status = vault.client.confirm_transaction(ramp.sent_signature).dig("value", 0)
+      signature = ramp.sent_signature
+      status = vault.client.confirm_transaction(signature).dig("value", 0)
 
       # The verdict itself is CdpRampTransaction#send_verdict — shared with
       # Cdp::OfframpSendsController#cosign, which rewinds on the same answer.
       # This method still owns what to DO with it (log, reschedule, re-enqueue).
-      case ramp.send_verdict(status)
+      # #chain_send_verdict reads the finalized block height and then the
+      # status again before it will answer :never_landed.
+      verdict = ramp.chain_send_verdict(status, client: vault.client) do
+        vault.client.confirm_transaction(signature).dig("value", 0)
+      end
+      case verdict
       when :landed
         ramp.mark_sent!
         Rails.logger.info("[cdp][send] #{ramp.partner_user_ref} confirmed on-chain sig=#{ramp.sent_signature} — sent")

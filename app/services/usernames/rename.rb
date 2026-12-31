@@ -128,6 +128,10 @@ module Usernames
         status: "pending",
         target: user,
         initiator_address: user.solana_address,
+        # A build fact, beside the signature: the ceiling on the block height
+        # this wire can land in, read after the build. Nil when the height
+        # cannot be read; the first status read then records it.
+        last_valid_block_height: OnchainSendVerdict.blockhash_ceiling(client),
         metadata: { username: username, signature: signature }.to_json
       )
     end
@@ -194,7 +198,7 @@ module Usernames
       read, chain = relay.read_status(signature)
       return outcome(:pending, row, signature: signature) unless read
 
-      case verdict(row, chain)
+      case verdict(row, chain, signature)
       when :landed
         outcome(:confirmed, row, signature: signature)
       when :failed
@@ -344,26 +348,42 @@ module Usernames
       }
     end
 
-    # A submitted row measures its blockhash window from the broadcast
-    # (OnchainSendVerdict). A pending row was never reported as sent, so it
-    # measures from its creation: the blockhash was fetched before that, and
-    # no wallet can land the wire once the window has passed.
-    def verdict(row, chain)
-      return row.send_verdict(chain) if row.submitted?
-
-      if chain && chain["err"].nil? && %w[confirmed finalized].include?(chain["confirmationStatus"]) then :landed
-      elsif chain && chain["err"] then :failed
-      elsif chain.nil? && Time.current > row.created_at + LAPSE then :never_landed
-      else :ambiguous
-      end
+    # ONE VERDICT (OnchainSendVerdict#chain_send_verdict), for a submitted row
+    # and a pending one alike. A status or an error counts only at confirmed
+    # or finalized, and "expired" needs the chain: the finalized block height
+    # past the ceiling recorded at the build. Only the floor differs. A
+    # submitted row measures it from the broadcast. A pending row was never
+    # reported as sent, so it measures from its creation (PendingAnchor): the
+    # wallet may have sent the wire at any moment since.
+    def verdict(row, chain, signature)
+      judged = row.submitted? ? row : PendingAnchor.new(row)
+      judged.chain_send_verdict(chain, client: client) { relay.reread_status(signature) }
     end
 
+    # A row that names no signature cannot be asked about, so no status can
+    # ever show its landing. It is closed only on the same proof, with no
+    # status read to make: past the floor, with the finalized block height
+    # past its ceiling. Without a readable height it stays pending, and
+    # #reconcile's give-up rule is what ends it.
     def lapse_without_signature(row)
-      anchor = row.broadcast_at || row.created_at
-      return outcome(:pending, row) unless Time.current > anchor + LAPSE
+      judged = PendingAnchor.new(row)
+      judged.ensure_send_ceiling!(client)
+      height = OnchainSendVerdict.finalized_block_height(client) if judged.blockhash_lapsed?
+      return outcome(:pending, row) unless judged.send_expired?(block_height: height)
 
       close(row, "expired")
       outcome(:expired, row)
+    end
+
+    # A rename row judged from the moment it was BUILT. The ceiling and its
+    # recording are the row's own.
+    PendingAnchor = Struct.new(:row) do
+      include OnchainSendVerdict
+
+      def broadcast_at = row.broadcast_at || row.created_at
+      def send_last_valid_block_height = row.send_last_valid_block_height
+      def send_ceiling_recordable? = row.send_ceiling_recordable?
+      def record_send_ceiling!(height) = row.record_send_ceiling!(height)
     end
 
     # Guarded on the row still being open, so a close never overwrites a

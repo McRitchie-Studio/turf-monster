@@ -149,6 +149,16 @@ module Cdp
         destination = OfframpDestination.resolve(@ramp.to_address)
         probed_signature = @ramp.sending? ? @ramp.sent_signature.to_s : ""
         probed_status = probed_signature.present? ? recorded_send_status(probed_signature) : nil
+        # THE VERDICT IS READ HERE TOO, because its proof is more RPC: the
+        # finalized block height, then the status a second time
+        # (OnchainSendVerdict#chain_send_verdict). The first hold below acts on
+        # it only if the row still names the signature it was read for.
+        probed_verdict = probed_signature.present? ? recorded_send_verdict(probed_signature, probed_status) : nil
+        # A ceiling on the block height the wire being cosigned can land in.
+        # Its blockhash was fetched at #prepare, before this read. Nil when the
+        # height cannot be read: the claim records none, the first verdict read
+        # fills it in, and until then the send is never called dead.
+        send_ceiling = OnchainSendVerdict.blockhash_ceiling(Solana::Config.client)
 
         vault = Solana::Vault.new
         outcome = nil
@@ -172,7 +182,7 @@ module Cdp
             # stale probe.
             outcome = :in_flight
           else
-            case rearm_verdict(probed_status)
+            case rearm_verdict(probed_verdict, probed_status)
             when :already_sent           then outcome = :already_sent
             when :in_flight              then outcome = :in_flight
             when :failed_sends_exhausted then outcome = :failed_sends_exhausted
@@ -227,7 +237,7 @@ module Cdp
             # server: once the client holds a fully-signed wire the broadcast is
             # out of our hands, and a row that never learned the signature could
             # not be reconciled against the chain.
-            if @ramp.mark_sending!(signed[:signature])
+            if @ramp.mark_sending!(signed[:signature], last_valid_block_height: send_ceiling)
               cosigned = signed
               outcome = :ok
             else
@@ -329,10 +339,15 @@ module Cdp
     #
     #   confirmed  landed. Verified as this wallet's transfer and recorded
     #              (#mark_sent!), and the Coinbase status poll is nudged.
-    #   failed     landed with an error. No USDC moved. The row is left as it
-    #              is: the next #cosign counts the failure and re-arms it.
-    #   expired    never landed and its blockhash no longer can. Same.
-    #   pending    anything else, including a status read that failed.
+    #   failed     landed with an error, at confirmed or finalized. No USDC
+    #              moved. The row is left as it is: the next #cosign counts
+    #              the failure and re-arms it.
+    #   expired    never landed, and the finalized block height is past its
+    #              last valid height, so it no longer can. Same.
+    #   pending    anything else: a status or an error seen only at
+    #              `processed`, a block height that could not be read, and a
+    #              status read that failed. The page keeps asking and is
+    #              offered no retry.
     def send_status
       return render_mode_error("Phantom") unless @ramp.wallet_web3?
       if Solana::RelayThrottle.over?("offramp_status", @ramp.wallet_address, limit: 60)
@@ -345,10 +360,11 @@ module Cdp
         return render json: send_state(@ramp.failed? ? "failed" : "idle", signature)
       end
 
-      read, status = Solana::SignedRelay.new.read_status(signature)
+      relay = Solana::SignedRelay.new
+      read, status = relay.read_status(signature)
       return render json: send_state("pending", signature) unless read
 
-      case @ramp.send_verdict(status)
+      case @ramp.chain_send_verdict(status, client: relay.chain_client) { relay.reread_status(signature) }
       when :landed
         # No semantic re-verification here, unlike #sent: this signature was
         # not reported by a client. #cosign derived it from the wire it had
@@ -470,8 +486,18 @@ module Cdp
       Solana::Config.client.confirm_transaction(signature)&.dig("value", 0)
     end
 
+    # The verdict on a recorded send, given the status just read for it. One
+    # call for #prepare and #cosign, so the two doors cannot read the chain two
+    # ways. When the status is absent this reads the finalized block height and
+    # then the status again (OnchainSendVerdict#chain_send_verdict); a failure
+    # of either is :ambiguous.
+    def recorded_send_verdict(signature, status)
+      @ramp.chain_send_verdict(status, client: Solana::Config.client) { recorded_send_status(signature) }
+    end
+
     # May #prepare build another wire for this row? Nil when it may; otherwise
-    # the refusal to render. READS ONLY.
+    # the refusal to render. It builds nothing and signs nothing; its one
+    # write is a missing block-height ceiling for the recorded send.
     #
     # A row that is not :sending has no outstanding send. A :sending row has
     # one, and a second transfer is built only when the chain's verdict on the
@@ -482,7 +508,9 @@ module Cdp
     #                           #cosign counts and re-arms (#rearm_verdict).
     #   :landed                 the USDC already moved: refuse.
     #   :ambiguous              the first may still land: refuse. This is the
-    #                           double send, and it is the common answer.
+    #                           double send, and it is the common answer. An
+    #                           error seen only at `processed` is here: it is
+    #                           not final, and the transfer can still land.
     #
     # A read that raises is not a verdict: the caller's rescue answers "busy".
     def retry_refusal
@@ -492,7 +520,7 @@ module Cdp
       # #rearm_verdict proceeds for a claim with no signature; so does this.
       return nil if signature.blank?
 
-      case @ramp.send_verdict(recorded_send_status(signature))
+      case recorded_send_verdict(signature, recorded_send_status(signature))
       when :failed, :never_landed
         nil
       when :landed
@@ -525,12 +553,17 @@ module Cdp
     #
     # :ambiguous is the common case and it REFUSES. An absent status means
     # in-flight or not-yet-indexed just as often as it means never-broadcast,
-    # and only the age of the broadcast tells them apart.
-    def rearm_verdict(status)
+    # and only the chain's block height tells them apart. An error seen at
+    # `processed` is :ambiguous too: it can be dropped with its fork.
+    #
+    # `verdict` was read by #cosign BEFORE the lock (#recorded_send_verdict),
+    # for the signature the row still names; `status` is the read it came
+    # from, kept for the log. Nothing is read here: no RPC under the lock.
+    def rearm_verdict(verdict, status)
       return :proceed unless @ramp.sending?
       return :proceed if @ramp.sent_signature.blank?
 
-      case @ramp.send_verdict(status)
+      case verdict
       when :landed
         :already_sent
       when :failed

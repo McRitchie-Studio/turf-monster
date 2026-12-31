@@ -15,6 +15,8 @@ module Cdp
   #   expired    transfer, and the next cosign counts the failure and re-arms
   #              the row (OfframpSendsController#rearm_verdict).
   #   ambiguous  ask again shortly, until the send window plus a grace period.
+  #              An error seen only at `processed` is here, and so is a send
+  #              with no status while the block height cannot prove it dead.
   class OfframpRelayVerifyJob < ApplicationJob
     queue_as :default
 
@@ -34,8 +36,15 @@ module Cdp
       return unless ramp&.offramp? && ramp.wallet_web3?
       return unless ramp.sending? && ramp.sent_signature.present?
 
-      read, status = Solana::SignedRelay.new.read_status(ramp.sent_signature)
-      verdict = read ? ramp.send_verdict(status) : :ambiguous
+      relay = Solana::SignedRelay.new
+      signature = ramp.sent_signature
+      read, status = relay.read_status(signature)
+      verdict =
+        if read
+          ramp.chain_send_verdict(status, client: relay.chain_client) { relay.reread_status(signature) }
+        else
+          :ambiguous
+        end
 
       case verdict
       when :landed
