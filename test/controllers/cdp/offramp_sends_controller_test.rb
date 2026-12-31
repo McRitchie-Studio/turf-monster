@@ -1057,4 +1057,164 @@ class Cdp::OfframpSendsControllerTest < ActionDispatch::IntegrationTest
       end
     end
   end
+
+  # ── the Phantom retry: prepare_send for a row whose send is dead ─────────
+  #
+  # THE DEFECT (found in review of turf-wallet-flows-server-broadcast). After
+  # a send failed or expired, the page said "start the cash-out again" and
+  # called prepare_send. The row was still :sending (only #cosign rewinds it),
+  # and prepare_send refused every :sending row with 422 "isn't ready to send
+  # (status: sending)". So the re-arm in #cosign could not be reached from
+  # the page, and a player whose send failed could not retry.
+
+  def prepare_post(ramp, vault:, statuses: {}, status_raises: nil)
+    fake_client = FakeSolanaClient.new(statuses, account_infos: { @to_address => token_account_info },
+                                                 status_raises: status_raises)
+    stub_solana_client(fake_client) do
+      Solana::Vault.stub :new, vault do
+        post cdp_offramp_prepare_send_path, params: { partner_user_ref: ramp.partner_user_ref }, as: :json
+      end
+    end
+  end
+
+  test "prepare_send builds again once the recorded send FAILED on chain (the regression)" do
+    with_cdp_ramp do
+      ramp = sending_ramp
+      log_in_as @user
+      vault = FakeVault.new
+
+      prepare_post(ramp, vault: vault, statuses: { "RelayedSig111" => failed_status })
+
+      assert_response :success, response.body
+      assert JSON.parse(response.body)["serialized_tx"].present?
+      assert_equal 1, vault.offramp_unsigned_calls.size
+      ramp.reload
+      assert ramp.sending?, "prepare_send decides nothing: only #cosign rewinds, under the row lock"
+      assert_equal "RelayedSig111", ramp.sent_signature
+      assert_equal 0, ramp.failed_send_count
+    end
+  end
+
+  test "prepare_send builds again once the recorded send can no longer land" do
+    with_cdp_ramp do
+      ramp = sending_ramp(broadcast_at: (CdpRampTransaction::BLOCKHASH_LAPSE + 1.minute).ago)
+      log_in_as @user
+      vault = FakeVault.new
+
+      prepare_post(ramp, vault: vault)
+
+      assert_response :success, response.body
+      assert_equal 1, vault.offramp_unsigned_calls.size
+    end
+  end
+
+  test "prepare_send REFUSES while the recorded send may still land: no second transfer is built" do
+    with_cdp_ramp do
+      ramp = sending_ramp(broadcast_at: 30.seconds.ago)
+      log_in_as @user
+      vault = FakeVault.new
+
+      prepare_post(ramp, vault: vault)
+
+      assert_response :unprocessable_entity
+      assert_match(/still being confirmed/, JSON.parse(response.body)["error"])
+      assert_empty vault.offramp_unsigned_calls, "a transfer was built while the first could still land"
+      assert ramp.reload.sending?
+      assert_equal "RelayedSig111", ramp.sent_signature
+    end
+  end
+
+  test "prepare_send refuses a row whose send LANDED" do
+    with_cdp_ramp do
+      ramp = sending_ramp
+      log_in_as @user
+      vault = FakeVault.new
+
+      prepare_post(ramp, vault: vault,
+                   statuses: { "RelayedSig111" => { "err" => nil, "confirmationStatus" => "confirmed" } })
+
+      assert_response :unprocessable_entity
+      assert_match(/already sent/, JSON.parse(response.body)["error"])
+      assert_empty vault.offramp_unsigned_calls
+    end
+  end
+
+  test "prepare_send answers busy, and builds nothing, when the status of the recorded send cannot be read" do
+    with_cdp_ramp do
+      ramp = sending_ramp
+      log_in_as @user
+      vault = FakeVault.new
+
+      prepare_post(ramp, vault: vault, status_raises: Solana::Client::RpcError.new("HTTP 503"))
+
+      assert_response :bad_gateway
+      assert_empty vault.offramp_unsigned_calls, "an unread status is not a verdict"
+      assert ramp.reload.sending?
+    end
+  end
+
+  test "the retry walk: send, fail on chain, start again, and exactly one wire is ever outstanding" do
+    with_cdp_ramp do
+      ramp = create_ramp(wallet_mode: "web3")
+      log_in_as @user
+      vault = FakeVault.new
+
+      # 1. The first attempt: prepare, sign, cosign. The server sends.
+      prepare_post(ramp, vault: vault)
+      assert_response :success, response.body
+      cosign_post(ramp, vault: vault)
+      assert_response :success, response.body
+      first = ramp.reload.sent_signature
+      assert ramp.sending?
+      assert first.present?
+
+      # 2. While it may still land, neither door opens.
+      prepare_post(ramp, vault: vault)
+      assert_response :unprocessable_entity
+      cosign_post(ramp, vault: vault)
+      assert_response :unprocessable_entity
+      assert_equal 1, vault.offramp_cosign_calls.size, "a second wire was house-signed while the first could still land"
+      assert_equal 1, vault.offramp_unsigned_calls.size
+
+      # 3. The chain says it failed. The page is told, and says start again.
+      dead = { first => failed_status }
+      status_post(ramp, statuses: dead)
+      assert_equal "failed", JSON.parse(response.body)["state"]
+      assert_match(/start the cash-out again/, JSON.parse(response.body)["message"])
+
+      # 4. Starting again works end to end: prepare (422 before this fix),
+      #    then the counted re-arm in #cosign.
+      prepare_post(ramp, vault: vault, statuses: dead)
+      assert_response :success, response.body
+      cosign_post(ramp, vault: vault, statuses: dead)
+      assert_response :success, response.body
+
+      ramp.reload
+      assert ramp.sending?
+      assert_equal 1, ramp.failed_send_count, "the house-paid failure is counted once, by #cosign"
+      assert_equal 2, vault.offramp_cosign_calls.size
+    end
+  end
+
+  test "send_status logs the error it swallows, with no provider URL" do
+    with_cdp_ramp do
+      ramp = sending_ramp
+      log_in_as @user
+      logged = []
+
+      boom = ->(*) { raise "exploded at https://mainnet.helius-rpc.com/?api-key=TEST-SENTINEL-NOT-A-REAL-KEY-0000" }
+      Rails.logger.stub :warn, ->(message = nil, &block) { logged << (message || block&.call).to_s } do
+        Solana::SignedRelay.stub :new, boom do
+          status_post(ramp)
+        end
+      end
+
+      assert_response :success
+      assert_equal "pending", JSON.parse(response.body)["state"]
+      line = logged.find { |entry| entry.include?("[cdp][send_status]") }
+      assert line, "the swallowed error left no log line"
+      assert_match(/RuntimeError/, line)
+      assert_no_match(/TEST-SENTINEL/, line)
+    end
+  end
 end

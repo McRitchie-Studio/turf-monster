@@ -512,7 +512,11 @@ class AccountsController < ApplicationController
     render json: { status: "error", state: "expired", message: "Rename expired — please try again." }, status: :unprocessable_entity
   rescue Usernames::Rename::Refused => e
     render json: { status: "error", state: "refused", message: e.message }, status: :unprocessable_entity
-  rescue StandardError
+  rescue StandardError => e
+    # Swallowed on purpose: the page keeps asking, and a failed read is not a
+    # verdict. Logged so a read that never succeeds is not invisible.
+    Rails.logger.warn("[rename][username_status] user=#{@user&.id} answered pending after " \
+                      "#{e.class}: #{Solana::Config.redact_message(e.message).to_s[0, 200]}")
     render json: { status: "ok", state: "pending", message: Usernames::Rename::MESSAGES[:pending] }
   end
 

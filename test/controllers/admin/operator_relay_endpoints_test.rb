@@ -387,13 +387,16 @@ class Admin::OperatorRelayEndpointsTest < ActionDispatch::IntegrationTest
       signed = sign(built["serialized_tx"], @cosigner)
 
       Rails.stub :cache, ActiveSupport::Cache::MemoryStore.new do
-        Admin::OperatorRelayActions::RELAY_LIMIT.times { relay(built["relay_ticket"], signed) }
-        sends = @client.sent.size
-        relay(built["relay_ticket"], signed)
+        travel_to Time.zone.at(Time.current.to_i / 60 * 60) do
+          Admin::OperatorRelayActions::RELAY_LIMIT.times { relay(built["relay_ticket"], signed) }
+          assert_response :success
+          sends = @client.sent.size
+          relay(built["relay_ticket"], signed)
 
-        assert_response :too_many_requests
-        assert_equal "not_sent", response.parsed_body["state"]
-        assert_equal sends, @client.sent.size
+          assert_response :too_many_requests
+          assert_equal "not_sent", response.parsed_body["state"]
+          assert_equal sends, @client.sent.size
+        end
       end
     end
   end

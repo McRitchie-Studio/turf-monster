@@ -193,6 +193,27 @@ class AccountsUsernameRelayTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "username_status logs the error it swallows, with no provider URL" do
+    logged = []
+    on_chain do
+      token, = start_rename
+      boom = ->(*) { raise "exploded at https://mainnet.helius-rpc.com/?api-key=TEST-SENTINEL-NOT-A-REAL-KEY-0000" }
+
+      Rails.logger.stub :warn, ->(message = nil, &block) { logged << (message || block&.call).to_s } do
+        Usernames::Rename.stub :new, Struct.new(:x) { define_method(:status, &boom) }.new do
+          post username_status_account_path, params: { token: token }, as: :json
+        end
+      end
+    end
+
+    assert_response :success
+    assert_equal "pending", response.parsed_body["state"]
+    line = logged.find { |entry| entry.include?("[rename][username_status]") }
+    assert line, "the swallowed error left no log line"
+    assert_match(/RuntimeError/, line)
+    assert_no_match(/TEST-SENTINEL/, line)
+  end
+
   test "a status poll never reports a failed read as an outcome" do
     on_chain do
       token, built = start_rename

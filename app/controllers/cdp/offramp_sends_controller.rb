@@ -52,10 +52,24 @@ module Cdp
     end
 
     # Phantom mode: resolve the destination on-chain (gates every send) and
-    # hand back the unsigned single-signer tx for Phantom to sign + broadcast.
+    # hand back the unsigned tx for Phantom to sign. The house is its fee
+    # payer and has NOT signed it, so this wire cannot be sent by anyone until
+    # #cosign judges it.
+    #
+    # A RETRY COMES THROUGH HERE TOO. After a send fails or expires the page
+    # says "start the cash-out again" and calls this first. The row is still
+    # :sending then (only #cosign rewinds it), and this action used to refuse
+    # every :sending row, so the page answered 422 "isn't ready to send
+    # (status: sending)" and the re-arm in #cosign could never be reached.
+    #
+    # A :sending row is prepared again ONLY when the chain says the recorded
+    # send is dead (#retry_refusal). That read decides nothing: it writes no
+    # state, and #cosign reads the chain again and decides under the row lock
+    # (#rearm_verdict), exactly as before. It exists so a player is not asked
+    # to sign a second transfer the server is about to refuse.
     def prepare
       return render_mode_error("Phantom") unless @ramp.wallet_web3?
-      return render_state_error unless @ramp.cdp_created?
+      return render_state_error unless @ramp.cdp_created? || @ramp.sending?
       return render_deadline_error unless within_send_window?
 
       amount = amount_base_units
@@ -68,6 +82,9 @@ module Cdp
       return render_minimum_error if below_minimum_withdrawal?
 
       rescue_and_log(target: @ramp, parent: current_user) do
+        refusal = retry_refusal
+        next render(json: refusal, status: :unprocessable_entity) if refusal
+
         destination = OfframpDestination.resolve(@ramp.to_address)
         built = Solana::Vault.new.build_user_usdc_transfer_unsigned(
           wallet_address: @ramp.wallet_address,
@@ -350,7 +367,11 @@ module Cdp
       else
         render json: send_state("pending", signature)
       end
-    rescue StandardError
+    rescue StandardError => e
+      # Swallowed on purpose: the page keeps asking, and a failed read is not
+      # a verdict. Logged so a read that never succeeds is not invisible.
+      Rails.logger.warn("[cdp][send_status] #{@ramp&.partner_user_ref} answered pending after " \
+                        "#{e.class}: #{Solana::Config.redact_message(e.message).to_s[0, 200]}")
       render json: send_state("pending", @ramp.sent_signature.to_s)
     end
 
@@ -447,6 +468,39 @@ module Cdp
     # in-flight send read as a dead one.
     def recorded_send_status(signature)
       Solana::Config.client.confirm_transaction(signature)&.dig("value", 0)
+    end
+
+    # May #prepare build another wire for this row? Nil when it may; otherwise
+    # the refusal to render. READS ONLY.
+    #
+    # A row that is not :sending has no outstanding send. A :sending row has
+    # one, and a second transfer is built only when the chain's verdict on the
+    # first is DEFINITIVE, by the same CdpRampTransaction#send_verdict that
+    # #rearm_verdict rewinds on:
+    #
+    #   :failed, :never_landed  the first can no longer move USDC: prepare.
+    #                           #cosign counts and re-arms (#rearm_verdict).
+    #   :landed                 the USDC already moved: refuse.
+    #   :ambiguous              the first may still land: refuse. This is the
+    #                           double send, and it is the common answer.
+    #
+    # A read that raises is not a verdict: the caller's rescue answers "busy".
+    def retry_refusal
+      return nil unless @ramp.sending?
+
+      signature = @ramp.sent_signature.to_s
+      # #rearm_verdict proceeds for a claim with no signature; so does this.
+      return nil if signature.blank?
+
+      case @ramp.send_verdict(recorded_send_status(signature))
+      when :failed, :never_landed
+        nil
+      when :landed
+        { error: "This cash-out was already sent. Give it a moment to confirm.", tx_signature: signature }
+      else
+        { error: "Your cash-out is still being confirmed on Solana. Give it a few minutes before trying again.",
+          tx_signature: signature }
+      end
     end
 
     # ONE COSIGN PER CASH-OUT ROW, and the rewind that re-arms it.
