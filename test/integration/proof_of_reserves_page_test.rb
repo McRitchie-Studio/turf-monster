@@ -47,7 +47,7 @@ class ProofOfReservesPageTest < ActionDispatch::IntegrationTest
     assert_equal "Balance unavailable", banner
     assert_no_match(/Solvent/, root.text)
     assert_no_match(/\$0\.00/, root.text, "no total is printed for a read that found nothing")
-    assert_match(/None of the 1 listed contest accounts was found on chain/, root.css('[data-field="unavailable"]').text.squish)
+    assert_match(/The listed contest account was not found on chain/, root.css('[data-field="unavailable"]').text.squish)
   end
 
   test "a Contest address that holds another contest's account shows no balance for it" do

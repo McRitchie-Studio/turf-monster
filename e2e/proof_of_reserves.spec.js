@@ -153,3 +153,27 @@ test("a failed read shows balance unavailable with the last good read, never a z
   expect(seen.rpc, "the browser called a Solana RPC").toEqual([]);
   expect(seen.failed, "a request failed").toEqual([]);
 });
+
+test("when no listed contest account is found the banner says unavailable, never Solvent at $0.00", async ({ page, baseURL }) => {
+  // The provider ANSWERED, and said none of the accounts exists: what a read
+  // of the wrong cluster looks like. Zero held against zero owed would total
+  // "Solvent $0.00", which is a wrong number with a green badge on it.
+  const staged = await stage(page, "absent");
+  expect(staged.status).toBe("unavailable");
+  expect(staged.provider_calls).toBe(1);
+
+  const seen = watchNetwork(page, baseURL);
+  await page.goto("/proof-of-reserves");
+  await page.waitForLoadState("networkidle");
+
+  await expect(page.locator('[data-test="proof-of-reserves"]')).toHaveAttribute("data-reserves-status", "unavailable");
+  await expect(banner(page).locator('[data-field="solvency"]')).toHaveText("Balance unavailable");
+  await expect(banner(page).locator('[data-field="unavailable"]')).toContainText(/listed contest accounts? was (not )?found\s+on chain/);
+  await expect(banner(page).locator('[data-field="unavailable"]')).toContainText("This does not mean the reserves are empty.");
+  await expect(row(page)).toHaveAttribute("data-state", "missing");
+
+  const text = await page.locator('[data-test="proof-of-reserves"]').innerText();
+  expect(text).not.toMatch(/\$0\.00/);
+  expect(text).not.toMatch(/Solvent|Undercollateralized/i);
+  expect(seen.rpc, "the browser called a Solana RPC").toEqual([]);
+});

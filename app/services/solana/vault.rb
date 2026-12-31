@@ -3993,8 +3993,8 @@ module Solana
     # contest-create cosigns simulate before they broadcast; this is that
     # simulation for the cash-out. Cdp::OfframpSendsController#cosign calls it
     # after cosigning and BEFORE it claims the row; only then does it send the
-    # bytes, on the server (Solana::SignedRelay#broadcast). Until 2026-12-31
-    # the bytes went back to the browser, which broadcast them itself.
+    # bytes, on the server (Solana::SignedRelay#broadcast). The bytes used to
+    # go back to the browser, which broadcast them itself.
     #
     # sig_verify:false + replace_recent_blockhash:true — the settings
     # #cosign_and_broadcast_entry and #simulate_and_broadcast use, and the RPC

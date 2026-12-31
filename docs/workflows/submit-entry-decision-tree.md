@@ -167,7 +167,7 @@ Hold to Confirm
 | Branch | Where |
 |---|---|
 | guest → auth modal — `confirmEntry()` | `app/views/contests/_turf_totals_board.html.erb:1768-1773` |
-| client preflight — the `eligibilityBlocker` export | `app/javascript/solana_utils.js:900`, mirrored onto `window` at `:988` |
+| client preflight — the `eligibilityBlocker` export | `app/javascript/solana_utils.js:866`, mirrored onto `window` at `:954` |
 | the blocker, re-checked inside `confirmEntry()` at submit time | `app/views/contests/_turf_totals_board.html.erb:1778-1782` |
 | route by session — `useOnchainFlow = sess.isWeb3 && this.contestOnchain` in `confirmEntry()` | `:1824`, branch taken at `:1838` |
 
@@ -337,7 +337,7 @@ prepare_entry
 | `Solana::Vault#ensure_user_account` | `#prepare_entry` at `app/controllers/contests_controller.rb:1086` |
 | username codes 6020-6022 → friendly message, in `Solana::ErrorInterpreter.interpret` | `app/services/solana/error_interpreter.rb:184-196` |
 | ATA for the SELECTED currency — `Solana::Vault#ensure_ata` | `#prepare_entry` at `app/controllers/contests_controller.rb:1117` |
-| unsigned tx on a FRESH blockhash — `Solana::Vault#build_enter_contest` sets no durable nonce | `app/services/solana/vault.rb:2368-2464` |
+| unsigned tx on a FRESH blockhash — `Solana::Vault#build_enter_contest` sets no durable nonce | `app/services/solana/vault.rb:2374-2470` |
 | `PendingTransaction` created, no signature | `#prepare_entry` at `app/controllers/contests_controller.rb:1138-1158` |
 
 ### 3b. Phantom signs (client)
@@ -391,9 +391,9 @@ confirm_onchain_entry
 | Branch | Where — each row names its owner; `ContestsController#confirm_onchain_entry` is `app/controllers/contests_controller.rb:1323-1478` |
 |---|---|
 | `assert_enterable!` PRE-FLIGHT | `#confirm_onchain_entry` at `:1348` |
-| build the expectation — `Solana::Vault#cosign_expectation` | `#confirm_onchain_entry` at `:1377-1381`; definition `app/services/solana/vault.rb:3678-3721` |
+| build the expectation — `Solana::Vault#cosign_expectation` | `#confirm_onchain_entry` at `:1377-1381`; definition `app/services/solana/vault.rb:3684-3727` |
 | C1 cosign guard — `Solana::Cosign::Expectation#verify!` | invoked inside `#cosign_and_broadcast_entry` below; definition `solana-studio lib/solana/cosign/expectation.rb` |
-| cosign + simulate + broadcast — `Solana::Vault#cosign_and_broadcast_entry` | `#confirm_onchain_entry` at `app/controllers/contests_controller.rb:1399-1407`; definition `app/services/solana/vault.rb:3802-3807` |
+| cosign + simulate + broadcast — `Solana::Vault#cosign_and_broadcast_entry` | `#confirm_onchain_entry` at `app/controllers/contests_controller.rb:1399-1407`; definition `app/services/solana/vault.rb:3808-3813` |
 | PT stamped with `tx_signature` immediately, BEFORE broadcast (`before_send:`) | `#confirm_onchain_entry` at `app/controllers/contests_controller.rb:1406` |
 | `ContestsController#verify_and_confirm_onchain_entry!` | `#confirm_onchain_entry` at `:1413-1416`; definition `:2893-2910` |
 | PT confirmed | `#confirm_onchain_entry` at `:1418` |
@@ -551,6 +551,6 @@ three:
    entrants. Entries use a fresh blockhash (re-prepared seconds before
    signing); the durable nonce is for slow operator cosigns only.
    `Solana::Vault#build_enter_contest` pins `dn = nil` with that reasoning
-   (`app/services/solana/vault.rb:2413-2457`). PR #136.
+   (`app/services/solana/vault.rb:2419-2463`). PR #136.
 
 <!-- citation-guard: enforced -->
