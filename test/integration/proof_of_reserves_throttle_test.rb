@@ -14,6 +14,7 @@ class ProofOfReservesThrottleTest < ActiveSupport::TestCase
     assert_equal "203.0.113.7", key_for("/proof-of-reserves")
     assert_equal "203.0.113.7", key_for("/proof-of-reserves.json")
     assert_equal "203.0.113.7", key_for("/proof-of-reserves/")
+    assert_equal "203.0.113.7", key_for("/proof-of-reserves", method: "HEAD")
     assert_nil key_for("/proof-of-reserves", method: "POST")
     assert_nil key_for("/proof-of-reserves-archive")
     assert_nil key_for("/contests")

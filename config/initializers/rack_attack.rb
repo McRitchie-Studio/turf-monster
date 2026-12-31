@@ -311,12 +311,12 @@ class Rack::Attack
   ### Throttle: the public proof-of-reserves page. It needs no account and
   # its read fronts the paid RPC provider. Solana::ReserveReader's cache is the
   # real meter (about one provider call per 45 seconds, whatever the traffic);
-  # this is the backstop for the day that cache is down and every load would
-  # read the chain. A person reloads a few times a minute. The route answers a
-  # format suffix too, so the match allows one.
+  # this caps what one IP can stack on a cold window. It is NO backstop for a
+  # cache outage: both ride the same Redis and fail open together (see above).
+  # HEAD runs the same action, so it counts. The match allows a format suffix.
   PROOF_OF_RESERVES_PATH = %r{\A/proof-of-reserves(?:\.[^/]*)?/?\z}
   throttle("proof_of_reserves/ip", limit: 30, period: 1.minute) do |req|
-    req.ip if req.get? && req.path.match?(PROOF_OF_RESERVES_PATH)
+    req.ip if (req.get? || req.head?) && req.path.match?(PROOF_OF_RESERVES_PATH)
   end
 
   ### Throttle: the agent API (/api/) — its own tier (docs/AGENT_API.md)
