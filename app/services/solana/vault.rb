@@ -3985,16 +3985,16 @@ module Solana
       end
     end
 
-    # PRE-FLIGHT A COSIGNED WIRE THIS SERVER WILL NOT BROADCAST ITSELF.
+    # PRE-FLIGHT A COSIGNED WIRE BEFORE ITS ROW IS CLAIMED.
     #
-    # #cosign_usdc_transfer hands the house-signed cash-out wire back to a
-    # browser, which broadcasts it with `skipPreflight: true`
-    # (app/javascript/cdp_offramp_send.js). So no node pre-flights it after the
-    # house signs, and a wire that FAILS on chain still charges its fee payer —
-    # the house. The entry and contest-create cosigns simulate before they
-    # broadcast; this is that simulation for the path that does not broadcast.
-    # Cdp::OfframpSendsController#cosign calls it after cosigning and BEFORE it
-    # claims the row or renders the bytes.
+    # The house-signed cash-out wire is sent with the node's own preflight
+    # skipped (this simulation is the preflight), and a wire that FAILS on
+    # chain still charges its fee payer — the house. The entry and
+    # contest-create cosigns simulate before they broadcast; this is that
+    # simulation for the cash-out. Cdp::OfframpSendsController#cosign calls it
+    # after cosigning and BEFORE it claims the row; only then does it send the
+    # bytes, on the server (Solana::SignedRelay#broadcast). Until 2026-12-31
+    # the bytes went back to the browser, which broadcast them itself.
     #
     # sig_verify:false + replace_recent_blockhash:true — the settings
     # #cosign_and_broadcast_entry and #simulate_and_broadcast use, and the RPC
