@@ -123,11 +123,15 @@ module Admin
 
         vault_pda_b58 = Solana::Keypair.encode_base58(Solana::Vault.new.vault_state_pda.first)
 
+        pin = operator_relay_pin(instruction, tx_sig)
+        raise "cosigner_pubkey is not the built transaction's" if pin && pin[:facts]["cosigner"] != cosigner
+
         Solana::TxVerifier.verify!(
           signature: tx_sig,
           instruction_name: instruction,
           signer_pubkey: cosigner,
-          writable_pubkey: vault_pda_b58
+          writable_pubkey: vault_pda_b58,
+          **(pin ? { instruction_data: pin[:instruction_data] } : {})
         )
 
         # Every extra cosigner must be in a SIGNER SLOT of what landed, not

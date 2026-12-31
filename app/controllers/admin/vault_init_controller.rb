@@ -100,11 +100,15 @@ module Admin
 
         vault_pda_b58 = Solana::Keypair.encode_base58(Solana::Vault.new.vault_state_pda.first)
 
+        pin = operator_relay_pin("initialize", tx_signature)
+        raise "creator_pubkey is not the built transaction's" if pin && pin[:facts]["creator"] != creator
+
         Solana::TxVerifier.verify!(
           signature: tx_signature,
           instruction_name: "initialize",
           signer_pubkey: creator,
-          writable_pubkey: vault_pda_b58
+          writable_pubkey: vault_pda_b58,
+          **(pin ? { instruction_data: pin[:instruction_data] } : {})
         )
 
         Rails.cache.delete(self.class.uninitialized_cache_key)

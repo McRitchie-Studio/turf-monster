@@ -262,4 +262,114 @@ test.describe("Phantom cash-out", () => {
 
     expect(refused).toEqual([]);
   });
+
+  // THE RETRY, IN THE MODAL'S OWN CODE (turf-admin-pause-server-broadcast).
+  // After a failed send the row stays `sending` (only #cosign rewinds it).
+  // The modal's 5-second status poll used to follow `sending` to the
+  // "settling" step, which hid the server's sentence and removed the button,
+  // so "start the cash-out again" could not be done. And prepare_send refused
+  // every `sending` row. This drives the modal's real component
+  // (window.cdpRampFlow, phantomSend and _applyStatus) on a stand-in modal
+  // store; the server half is test/controllers/cdp/offramp_sends_controller_test.rb.
+  test("a failed send keeps its send step and its retry, and the retry goes through", async ({ page }) => {
+    await page.addInitScript(() => {
+      window.solana = {
+        isPhantom: true,
+        get publicKey() {
+          return { toBase58: () => window.__cashoutWallet };
+        },
+        connect: async () => ({ publicKey: { toBase58: () => window.__cashoutWallet } }),
+        signTransaction: async (tx) => tx
+      };
+    });
+    const refused = await watchBrowserRpc(page);
+    await page.goto("/");
+    await expect.poll(() => page.evaluate(() => typeof window.buildAndSendOfframpUsdcTransfer)).toBe("function");
+    expect(await page.evaluate(() => typeof window.cdpRampFlow)).toBe("function");
+
+    const fixture = await page.evaluate(() => {
+      const house = solanaWeb3.Keypair.generate();
+      const wallet = solanaWeb3.Keypair.generate();
+      const tx = new solanaWeb3.Transaction();
+      tx.recentBlockhash = solanaWeb3.Keypair.generate().publicKey.toBase58();
+      tx.feePayer = house.publicKey;
+      tx.add(
+        new solanaWeb3.TransactionInstruction({
+          keys: [{ pubkey: wallet.publicKey, isSigner: true, isWritable: false }],
+          programId: solanaWeb3.SystemProgram.programId,
+          data: new Uint8Array([1, 2, 3])
+        })
+      );
+      const bytes = tx.serialize({ requireAllSignatures: false, verifySignatures: false });
+      window.__cashoutWallet = wallet.publicKey.toBase58();
+      window.confirmSolanaNetworkIntent = async () => true;
+      window.tmOfframpPollIntervalMs = 20;
+      window.tmOfframpPollLimitMs = 2000;
+
+      // The real component on a stand-in for the modal host's store.
+      const props = { flow: "sell", step: "send", walletMode: "web3", partnerUserRef: "tm-cashout-probe" };
+      const flow = window.cdpRampFlow();
+      flow.$store = { modals: { current: () => ({ props }), advance: (patch) => Object.assign(props, patch) } };
+      flow._startPoll = () => {};
+      window.__flow = flow;
+      window.__flowProps = props;
+      return { wallet: window.__cashoutWallet, b64: btoa(String.fromCharCode.apply(null, new Uint8Array(bytes))) };
+    });
+
+    let prepares = 0;
+    await page.route("**/cdp/offramp/prepare_send", (route) => {
+      prepares += 1;
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ serialized_tx: fixture.b64, wallet_address: fixture.wallet })
+      });
+    });
+    await page.route("**/cdp/offramp/cosign_send", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ ok: true, state: "pending", tx_signature: "Sig1", wallet_address: fixture.wallet })
+      })
+    );
+    let answer = { ok: true, state: "pending" };
+    await page.route("**/cdp/offramp/send_status", (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(answer) })
+    );
+    const poll = (status) => page.evaluate((s) => window.__flow._applyStatus({ status: s }), status);
+    const step = () => page.evaluate(() => window.__flowProps.step);
+
+    // 1. The send is in flight and the row reads `sending`. The step stays.
+    await page.evaluate(() => {
+      window.__sendDone = window.__flow.phantomSend();
+    });
+    await expect.poll(() => page.evaluate(() => window.__flow.sendStatus)).toMatch(/Waiting for Solana/);
+    await poll("sending");
+    expect(await step()).toBe("send");
+
+    // 2. It fails. The server's sentence is on the send step, and the poll
+    //    (the row is STILL `sending`) does not take the step away.
+    answer = { ok: true, state: "failed", message: "The transfer failed on Solana and no USDC was sent. Please start the cash-out again." };
+    await page.evaluate(() => window.__sendDone);
+    expect(await page.evaluate(() => window.__flowProps.sendError)).toMatch(/start the cash-out again/);
+    await poll("sending");
+    expect(await step()).toBe("send");
+    expect(await page.evaluate(() => window.__flow.sendBusy)).toBe(false);
+
+    // 3. Starting again asks the server to prepare again, and goes through.
+    answer = { ok: true, state: "confirmed", tx_signature: "Sig2" };
+    await page.evaluate(() => window.__flow.phantomSend());
+    expect(prepares).toBe(2);
+    expect(await page.evaluate(() => window.__flowProps.sendError)).toBe("");
+    expect(await step()).toBe("settling");
+
+    // 4. CONTROL: a send this tab did NOT make is still followed.
+    await page.evaluate(() => {
+      window.__flowProps.step = "send";
+    });
+    await poll("sending");
+    expect(await step()).toBe("settling");
+
+    expect(refused).toEqual([]);
+  });
 });

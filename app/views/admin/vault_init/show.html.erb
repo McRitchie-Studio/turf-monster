@@ -250,7 +250,8 @@
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
         body: JSON.stringify({
           creator_pubkey: payload.creator_pubkey,
-          tx_signature: signature
+          tx_signature: signature,
+          relay_ticket: buildData.relay_ticket
         })
       });
       var confirmData = await confirmResp.json();

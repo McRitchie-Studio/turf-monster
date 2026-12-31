@@ -38,10 +38,9 @@ const { watchBrowserRpc } = require("./no_browser_rpc");
 // Screenshots of each panel state, when a directory is named. Not an
 // assertion: the lane runs without it.
 const SHOTS = process.env.OPERATOR_RELAY_SHOTS || null;
-async function shot(page, name) {
+async function shot(page, name, { panelShown = true } = {}) {
   if (!SHOTS) return;
-  const relayPanel = page.locator("#operator-relay-panel");
-  if (await relayPanel.isVisible()) await relayPanel.scrollIntoViewIfNeeded();
+  if (panelShown) await page.locator("#operator-relay-panel").scrollIntoViewIfNeeded();
   await page.screenshot({ path: path.join(SHOTS, name + ".png"), fullPage: false });
 }
 
@@ -209,7 +208,7 @@ test.describe("The operator's vault actions are sent by the server", () => {
     await openVaultState(page, wallets);
     await expect(panel(page)).toBeHidden();
     await expect(page.locator("#cosign-config")).toHaveCount(0);
-    await shot(page, "01-vault-state-before-pause");
+    await shot(page, "01-vault-state-before-pause", { panelShown: false });
 
     await page.locator('input[name="reason"]').fill("e2e drill");
     await page.locator("#vault-pause-btn").click();
@@ -246,9 +245,6 @@ test.describe("The operator's vault actions are sent by the server", () => {
     await retune(request, "confirmed");
     expect((await confirmed).status()).toBe(200);
     await expect.poll(() => answers.map((a) => a.state)).toContain("confirmed");
-    if (SHOTS) {
-      await page.waitForLoadState("load");
-    }
 
     // 3. THE SERVER SENT ONE WIRE, signed by its own key and this wallet:
     //    one instruction of the app's program behind the builder's two

@@ -415,6 +415,48 @@ class Admin::OperatorRelayEndpointsTest < ActionDispatch::IntegrationTest
     end
   end
 
+  # ── confirm is pinned to the build ──────────────────────────────────────
+
+  test "confirm, given the build's ticket, verifies that transaction and its whole instruction data" do
+    log_in_as(@admin)
+    seen = []
+    verify = ->(**kwargs) { seen << kwargs; true }
+
+    on_stub_chain do
+      built = build_pause(reason: "settle bug")
+      signature = relay(built["relay_ticket"], sign(built["serialized_tx"], @cosigner))["tx_signature"]
+      confirm = lambda do |overrides = {}|
+        post admin_confirm_vault_state_path, as: :json, params: {
+          cosigner_pubkey: @cosigner.to_base58, tx_signature: signature, instruction: "pause",
+          relay_ticket: built["relay_ticket"]
+        }.merge(overrides)
+      end
+
+      Solana::TxVerifier.stub :verify!, verify do
+        confirm.call
+        assert_response :success, response.body
+        expected = Solana::OperatorRelay.instruction_data("pause", { "reason" => "settle bug" })
+        assert_equal expected.b, seen.first[:instruction_data].b, "the pause reason is not pinned"
+        assert_equal signature, seen.first[:signature]
+
+        seen.clear
+        confirm.call(tx_signature: Solana::Keypair.encode_base58(SecureRandom.random_bytes(64)))
+        assert_response :unprocessable_entity
+        assert_match(/not the transaction this page built/, response.parsed_body["error"])
+
+        confirm.call(instruction: "unpause")
+        assert_response :unprocessable_entity
+
+        confirm.call(cosigner_pubkey: @extra.to_base58)
+        assert_response :unprocessable_entity
+
+        confirm.call(relay_ticket: built["relay_ticket"] + "x")
+        assert_response :unprocessable_entity
+        assert_empty seen, "a confirm that does not match the build reached the verifier"
+      end
+    end
+  end
+
   # ── where the operator's page may connect ───────────────────────────────
 
   def connect_src(header)

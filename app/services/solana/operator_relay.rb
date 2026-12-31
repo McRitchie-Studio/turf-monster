@@ -201,6 +201,17 @@ module Solana
       ticket.fetch("facts").merge("action" => ticket.fetch("action"))
     end
 
+    # What the confirm step must find on chain for a ticket's transaction: the
+    # signature the build produced (so the message is the built one, whole)
+    # and the instruction's full data, with the facts it was built from.
+    # Raises Refused.
+    def confirmation_pin(token:, admin_id:, actions: ACTIONS)
+      ticket = open_ticket(token, admin_id: admin_id, actions: actions)
+      action = ticket.fetch("action")
+      { action: action, signature: SignedRelay.built_signature(ticket.fetch("wire")),
+        instruction_data: self.class.instruction_data(action, ticket.fetch("facts")), facts: ticket.fetch("facts") }
+    end
+
     # The instruction data each action must carry, from the ticket's facts.
     # Written out here, apart from the builders in Solana::Vault, on purpose:
     # the relay states what it expects without asking the code it is judging.
@@ -225,7 +236,6 @@ module Solana
     # The chain's error, with the program's own name for it where the pinned
     # IDL (Solana::Config::IDL_PATH) has one. Never raises.
     module ErrorDetail
-
       def self.for(err)
         return nil if err.nil?
 

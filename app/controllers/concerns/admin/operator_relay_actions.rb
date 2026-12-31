@@ -98,6 +98,23 @@ module Admin
     # Seal the ticket for a wire a build action has just returned. `fee_payer`
     # is read here, where the builder has just used the server's key, so the
     # relay never loads one.
+    # What #confirm must find on chain, from the build's own ticket: nil when
+    # the request carries none (a page loaded before this shipped). With a
+    # ticket, the signature the operator reports must be the one the BUILD
+    # produced, and TxVerifier pins the instruction's whole data (the pause
+    # reason; the init signers, threshold and treasury authority), so the
+    # audit row cannot be written for some other transaction of the same name.
+    def operator_relay_pin(action, tx_signature)
+      return nil if params[:relay_ticket].blank?
+
+      pin = Solana::OperatorRelay.new.confirmation_pin(token: params[:relay_ticket], admin_id: current_user.id,
+                                                       actions: self.class::RELAY_ACTIONS)
+      raise "This is not the #{action} this page built" unless pin[:action] == action.to_s
+      raise "tx_signature is not the transaction this page built" unless pin[:signature] == tx_signature
+
+      pin
+    end
+
     def operator_relay_ticket(action, wire, facts)
       Solana::OperatorRelay.issue(
         action: action, wire: wire, admin_id: current_user.id,

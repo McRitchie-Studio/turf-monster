@@ -378,7 +378,8 @@
           cosigner_pubkey: payload.cosigner_pubkey,
           extra_cosigners: buildData.extra_cosigners || [],
           tx_signature: signature,
-          instruction: instruction
+          instruction: instruction,
+          relay_ticket: buildData.relay_ticket
         })
       });
       var confirmData = await confirmResp.json();
